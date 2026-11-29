@@ -1,0 +1,5 @@
+bench_matmul
+*.o
+*.dSYM/
+.DS_Store
+models/
