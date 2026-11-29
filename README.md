@@ -51,6 +51,15 @@ yet.
    the artifact worth sharing publicly.
 2. **v2 (cross-platform)** — same kernels, add Linux/Graviton and Android
    build targets and packaging, now that there's something working to port.
+3. **v3 (bigger models)** — once the dense 7B pipeline is solid, test
+   against larger models on bigger machines, e.g.
+   [Inkling 2 Mini](https://huggingface.co/Xylolabs/Inkling-2-Mini-GGUF)
+   (26B, MoE + looped-transformer architecture). This needs real new work,
+   not just a config change: MoE expert routing/dispatch in the forward
+   pass, and memory/offload handling for weights that no longer fit in one
+   machine's unified memory the way the 7B dense model does. The loader and
+   matmul kernel are being kept model-size-agnostic now so that work is
+   additive later rather than a rewrite.
 
 ## Building
 
