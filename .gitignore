@@ -9,6 +9,7 @@ models/
 neoncoder
 test_gguf
 test_matmul
+test_model
 test_q4q8
 test_server
 test_tokenizer

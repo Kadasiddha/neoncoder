@@ -83,6 +83,11 @@ generator work and are checked against independent references (see
 
 ## Testing
 
+> **Test machine:** all results in this README were measured on a MacBook
+> Air (M1, 2020; MacBookAir10,1) with 16 GB of memory and a 512 GB SSD:
+> Apple M1, 4 performance + 4 efficiency cores, macOS 27.2.1. Other machines
+> will give different speeds.
+
 Everything below is reproducible: `make test` runs the unit tests, and
 `tools/verify/run.sh model.gguf` runs the model-level checks (needs Python
 with `pip install gguf numpy`). "Independent reference" means code that
@@ -165,8 +170,8 @@ did.
 
 ### Kernel speed
 
-Apple M1 (4 performance + 4 efficiency cores, ~68 GB/s memory), idle
-machine, Qwen2.5-7B layer shapes, best thread count; int8 times include
+MacBook Air M1 (16 GB; 4 performance + 4 efficiency cores, ~68 GB/s
+memory), idle machine, Qwen2.5-7B layer shapes, best thread count; int8 times include
 quantizing the activations (`bench_q4_matmul`):
 
 | Layer | fp32 activations | int8 activations + `SDOT` |

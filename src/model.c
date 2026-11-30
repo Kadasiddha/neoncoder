@@ -14,6 +14,11 @@
 
 /* Tokens per internal batch: bounds scratch memory independent of prompt length. */
 #define BATCH 64
+/* Query tokens per attention work item during prompt processing; GQA groups up to 64 heads. */
+#define ATTN_TB 4
+/* Attention is computed in fixed chunks of positions whose partial results are merged in order. */
+#define ATTN_CH 64
+#define MAX_HEAD_DIM 256
 
 __attribute__((format(printf, 3, 4)))
 static void set_err(char *err, size_t errlen, const char *fmt, ...) {
@@ -112,12 +117,12 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
     }
     if (!get_int(g, arch, "attention.head_count_kv", &m->n_head_kv)) m->n_head_kv = m->n_head;
     if (!get_float(g, arch, "rope.freq_base", &m->rope_base)) m->rope_base = 10000.0f;
-    if (m->d_model % m->n_head || m->n_head % m->n_head_kv) {
-        set_err(err, errlen, "inconsistent head counts");
+    if (m->d_model % m->n_head || m->n_head % m->n_head_kv || m->n_head / m->n_head_kv > 64) {
+        set_err(err, errlen, "inconsistent or unsupported head counts");
         goto fail;
     }
     m->head_dim = m->d_model / m->n_head;
-    if (m->head_dim % 8 || m->d_model % 32 || m->d_ff % 32) {
+    if (m->head_dim % 16 || m->head_dim > MAX_HEAD_DIM || m->d_model % 32 || m->d_ff % 32) {
         set_err(err, errlen, "unsupported dimensions (head_dim %d, d_model %d, d_ff %d)",
                 m->head_dim, m->d_model, m->d_ff);
         goto fail;
@@ -192,8 +197,14 @@ struct nc_ctx {
     float *k_cache, *v_cache; /* [layer][pos][kvd] */
     float *x, *h, *q, *k, *v, *att, *gate, *up;
     q8_block_t *xq;
-    float *rope_inv_freq;
-    float *scores; /* per worker: n_ctx floats */
+    float *rope_cos, *rope_sin; /* [n_ctx][head_dim / 2] */
+    int attn_q;                 /* max queries per attention item: ATTN_TB * GQA group */
+    int attn_chunks;            /* ceil(n_ctx / ATTN_CH) */
+    float *scores;              /* per worker: attn_q * ATTN_CH */
+    float *attn_acc;            /* per worker: 2 * attn_q * head_dim (running state, chunk partial) */
+    float *attn_ms;             /* per worker: 4 * attn_q (running max/sum, chunk max/sum) */
+    float *part_a;              /* decode split: [ATTN_TB * n_head][attn_chunks][head_dim] */
+    float *part_ms;             /* decode split: [ATTN_TB * n_head][attn_chunks][2] */
     float *logits;
     int logits_rows;
 };
@@ -224,19 +235,36 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->gate = malloc(sizeof(float) * BATCH * f);
     c->up = malloc(sizeof(float) * BATCH * f);
     c->xq = malloc(sizeof(q8_block_t) * BATCH * (size_t)((f > d ? f : d) / 32));
-    c->rope_inv_freq = malloc(sizeof(float) * (size_t)(m->head_dim / 2));
-    c->scores = malloc(sizeof(float) * (size_t)nth * n_ctx);
+    size_t rope = (size_t)n_ctx * (size_t)(m->head_dim / 2);
+    c->rope_cos = malloc(sizeof(float) * rope);
+    c->rope_sin = malloc(sizeof(float) * rope);
+    c->attn_q = ATTN_TB * (m->n_head / m->n_head_kv);
+    c->attn_chunks = (n_ctx + ATTN_CH - 1) / ATTN_CH;
+    size_t split_q = (size_t)ATTN_TB * m->n_head * c->attn_chunks;
+    c->scores = malloc(sizeof(float) * (size_t)nth * c->attn_q * ATTN_CH);
+    c->attn_acc = malloc(sizeof(float) * (size_t)nth * 2 * c->attn_q * m->head_dim);
+    c->attn_ms = malloc(sizeof(float) * (size_t)nth * 4 * c->attn_q);
+    c->part_a = malloc(sizeof(float) * split_q * m->head_dim);
+    c->part_ms = malloc(sizeof(float) * split_q * 2);
     c->logits = malloc(sizeof(float) * (size_t)m->n_vocab);
     c->logits_rows = 1;
     if (!c->pool || !c->k_cache || !c->v_cache || !c->x || !c->h || !c->q || !c->k || !c->v ||
-        !c->att || !c->gate || !c->up || !c->xq || !c->rope_inv_freq || !c->scores || !c->logits) {
+        !c->att || !c->gate || !c->up || !c->xq || !c->rope_cos || !c->rope_sin || !c->scores ||
+        !c->attn_acc || !c->attn_ms || !c->part_a || !c->part_ms || !c->logits) {
         set_err(err, errlen, "out of memory (KV cache needs %.1f MB for n_ctx %d)",
                 2.0 * sizeof(float) * (double)cache / 1e6, n_ctx);
         nc_ctx_free(c);
         return NULL;
     }
-    for (int i = 0; i < m->head_dim / 2; i++)
-        c->rope_inv_freq[i] = (float)pow((double)m->rope_base, -2.0 * i / m->head_dim);
+    int half = m->head_dim / 2;
+    for (int i = 0; i < half; i++) {
+        float inv_freq = (float)pow((double)m->rope_base, -2.0 * i / m->head_dim);
+        for (int pos = 0; pos < n_ctx; pos++) {
+            float theta = (float)pos * inv_freq;
+            c->rope_cos[(size_t)pos * half + i] = cosf(theta);
+            c->rope_sin[(size_t)pos * half + i] = sinf(theta);
+        }
+    }
     return c;
 }
 
@@ -244,8 +272,9 @@ void nc_ctx_free(nc_ctx_t *c) {
     if (!c) return;
     q4_pool_destroy(c->pool);
     free(c->k_cache); free(c->v_cache); free(c->x); free(c->h); free(c->q); free(c->k);
-    free(c->v); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->rope_inv_freq);
-    free(c->scores); free(c->logits);
+    free(c->v); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->rope_cos);
+    free(c->rope_sin); free(c->scores); free(c->attn_acc);
+    free(c->attn_ms); free(c->part_a); free(c->part_ms); free(c->logits);
     free(c);
 }
 
@@ -263,6 +292,26 @@ static float dot_f32(const float *a, const float *b, int n) {
     float s = vaddvq_f32(vaddq_f32(s0, s1));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+}
+
+/*
+ * exp(x) as 2^k * e^r with |r| <= ln2/2 and a degree-6 polynomial (~1 ulp).
+ * Inputs are clamped to [-87, 88] so the exponent stays in range; NaN propagates.
+ */
+static inline float32x4_t exp_f32(float32x4_t x) {
+    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.0f)), vdupq_n_f32(-87.0f));
+    float32x4_t k = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_f32(x, k, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, k, vdupq_n_f32(1.42860682030941723e-06f));
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    int32x4_t e = vshlq_n_s32(vcvtq_s32_f32(k), 23);
+    return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), e));
 }
 
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
@@ -312,61 +361,304 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
 /* NEOX-style rotary embedding (Qwen2): pairs (i, i + head_dim/2) rotate by pos * inv_freq[i]. */
 static void rope(const nc_ctx_t *c, float *v, int n_heads, int pos) {
     int hd = c->m->head_dim, half = hd / 2;
-    for (int i = 0; i < half; i++) {
-        float theta = (float)pos * c->rope_inv_freq[i];
-        float cs = cosf(theta), sn = sinf(theta);
-        for (int h = 0; h < n_heads; h++) {
-            float *p = v + h * hd;
-            float a = p[i], b = p[i + half];
-            p[i] = a * cs - b * sn;
-            p[i + half] = a * sn + b * cs;
+    const float *cs = c->rope_cos + (size_t)pos * half, *sn = c->rope_sin + (size_t)pos * half;
+    for (int h = 0; h < n_heads; h++) {
+        float *p = v + h * hd;
+        for (int i = 0; i < half; i += 4) {
+            float32x4_t a = vld1q_f32(p + i), b = vld1q_f32(p + half + i);
+            float32x4_t c4 = vld1q_f32(cs + i), s4 = vld1q_f32(sn + i);
+            vst1q_f32(p + i, vfmsq_f32(vmulq_f32(a, c4), b, s4));
+            vst1q_f32(p + half + i, vfmaq_f32(vmulq_f32(a, s4), b, c4));
         }
     }
+}
+
+/* In place s[p] = exp(s[p] - max) over len scores; reports the max and the sum. */
+static void softmax_exp(float *s, int len, float *max_out, float *sum_out) {
+    float32x4_t mv = vdupq_n_f32(-INFINITY);
+    int p = 0;
+    for (; p + 4 <= len; p += 4) mv = vmaxq_f32(mv, vld1q_f32(s + p));
+    float mx = vmaxvq_f32(mv);
+    for (; p < len; p++) mx = s[p] > mx ? s[p] : mx;
+    float32x4_t sum = vdupq_n_f32(0.0f), m4 = vdupq_n_f32(mx);
+    for (p = 0; p + 4 <= len; p += 4) {
+        float32x4_t e = exp_f32(vsubq_f32(vld1q_f32(s + p), m4));
+        vst1q_f32(s + p, e);
+        sum = vaddq_f32(sum, e);
+    }
+    float tot = vaddvq_f32(sum);
+    if (p < len) {
+        float tmp[4] = {0, 0, 0, 0}, out[4];
+        for (int i = 0; p + i < len; i++) tmp[i] = s[p + i];
+        vst1q_f32(out, exp_f32(vsubq_f32(vld1q_f32(tmp), m4)));
+        for (int i = 0; p + i < len; i++) {
+            s[p + i] = out[i];
+            tot += out[i];
+        }
+    }
+    *max_out = mx;
+    *sum_out = tot;
+}
+
+static inline float exp1(float x) { return vgetq_lane_f32(exp_f32(vdupq_n_f32(x)), 0); }
+
+/*
+ * Attention dot products. Every (query, position) pair is one float32x4
+ * accumulator over head_dim in ascending order, then a horizontal add, in all
+ * three helpers, so a score never depends on how pairs are tiled.
+ */
+static inline float qk1(const float *q, const float *k, int hd) {
+    float32x4_t s = vdupq_n_f32(0.0f);
+    for (int i = 0; i < hd; i += 4) s = vfmaq_f32(s, vld1q_f32(q + i), vld1q_f32(k + i));
+    return vaddvq_f32(s);
+}
+
+static inline void qk1x4(const float *q, const float *k, size_t ks, int hd, float out[4]) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    for (int i = 0; i < hd; i += 4) {
+        float32x4_t qv = vld1q_f32(q + i);
+        s0 = vfmaq_f32(s0, qv, vld1q_f32(k + i));
+        s1 = vfmaq_f32(s1, qv, vld1q_f32(k + ks + i));
+        s2 = vfmaq_f32(s2, qv, vld1q_f32(k + 2 * ks + i));
+        s3 = vfmaq_f32(s3, qv, vld1q_f32(k + 3 * ks + i));
+    }
+    out[0] = vaddvq_f32(s0); out[1] = vaddvq_f32(s1); out[2] = vaddvq_f32(s2); out[3] = vaddvq_f32(s3);
+}
+
+static inline void qk4x4(const float *const *q, const float *k, size_t ks, int hd, float out[4][4]) {
+    float32x4_t s[4][4];
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) s[a][b] = vdupq_n_f32(0.0f);
+    for (int i = 0; i < hd; i += 4) {
+        float32x4_t kv[4] = {vld1q_f32(k + i), vld1q_f32(k + ks + i), vld1q_f32(k + 2 * ks + i),
+                             vld1q_f32(k + 3 * ks + i)};
+        for (int a = 0; a < 4; a++) {
+            float32x4_t qv = vld1q_f32(q[a] + i);
+            for (int b = 0; b < 4; b++) s[a][b] = vfmaq_f32(s[a][b], qv, kv[b]);
+        }
+    }
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) out[a][b] = vaddvq_f32(s[a][b]);
+}
+
+/*
+ * Partial attention of nq queries sharing one KV head over positions
+ * [p0, p1): query k sees positions below len[k] (len never decreases with k).
+ * For each query with len[k] > p0 writes ms[2k] = max score, ms[2k+1] =
+ * sum of exp(score - max) and a[k] = that-weighted sum of V rows. Each
+ * (query, position) pair is computed the same way however queries are
+ * grouped, so results don't depend on the work split.
+ */
+static void attn_partial(const float *const *q, const int *len, int nq, const float *kc,
+                         const float *vc, int kvd, int hd, float scale, int p0, int p1, float *sc,
+                         float *ms, float *a) {
+    int kf = 0;
+    while (kf < nq && len[kf] <= p0) kf++;
+    for (int k0 = kf; k0 < nq; k0 += 4) {
+        int kn = nq - k0 < 4 ? nq - k0 : 4, pe[4];
+        for (int x = 0; x < kn; x++) pe[x] = len[k0 + x] < p1 ? len[k0 + x] : p1;
+        int lmax = pe[kn - 1], lmin = pe[0];
+        int p = p0;
+        for (; p + 4 <= lmax; p += 4) {
+            float o[4][4];
+            if (kn == 4) qk4x4(q + k0, kc + (size_t)p * kvd, (size_t)kvd, hd, o);
+            else
+                for (int x = 0; x < kn; x++) qk1x4(q[k0 + x], kc + (size_t)p * kvd, (size_t)kvd, hd, o[x]);
+            for (int x = 0; x < kn; x++)
+                for (int b = 0; b < 4; b++)
+                    if (p + b < pe[x]) sc[(size_t)(k0 + x) * ATTN_CH + p + b - p0] = o[x][b] * scale;
+        }
+        for (int x = 0; x < kn; x++)
+            for (int pp = p; pp < pe[x]; pp++)
+                sc[(size_t)(k0 + x) * ATTN_CH + pp - p0] = qk1(q[k0 + x], kc + (size_t)pp * kvd, hd) * scale;
+        for (int x = 0; x < kn; x++)
+            softmax_exp(sc + (size_t)(k0 + x) * ATTN_CH, pe[x] - p0, &ms[2 * (k0 + x)], &ms[2 * (k0 + x) + 1]);
+
+        /* V: positions all queries of the tile see use 16 register accumulators per 16-wide slice. */
+        const float *w[4];
+        for (int x = 0; x < 4; x++) w[x] = sc + (size_t)(k0 + (x < kn ? x : 0)) * ATTN_CH - p0;
+        for (int i = 0; i < hd; i += 16) {
+            if (kn == 4) {
+                float32x4_t r[4][4];
+                for (int x = 0; x < 4; x++)
+                    for (int b = 0; b < 4; b++) r[x][b] = vdupq_n_f32(0.0f);
+                for (int pp = p0; pp < lmin; pp++) {
+                    const float *vp = vc + (size_t)pp * kvd + i;
+                    float32x4_t v0 = vld1q_f32(vp), v1 = vld1q_f32(vp + 4), v2 = vld1q_f32(vp + 8), v3 = vld1q_f32(vp + 12);
+                    for (int x = 0; x < 4; x++) {
+                        float wx = w[x][pp];
+                        r[x][0] = vfmaq_n_f32(r[x][0], v0, wx);
+                        r[x][1] = vfmaq_n_f32(r[x][1], v1, wx);
+                        r[x][2] = vfmaq_n_f32(r[x][2], v2, wx);
+                        r[x][3] = vfmaq_n_f32(r[x][3], v3, wx);
+                    }
+                }
+                for (int x = 0; x < 4; x++)
+                    for (int b = 0; b < 4; b++) vst1q_f32(a + (size_t)(k0 + x) * hd + i + 4 * b, r[x][b]);
+            } else {
+                for (int x = 0; x < kn; x++) {
+                    float32x4_t r0 = vdupq_n_f32(0.0f), r1 = r0, r2 = r0, r3 = r0;
+                    for (int pp = p0; pp < lmin; pp++) {
+                        const float *vp = vc + (size_t)pp * kvd + i;
+                        float wx = w[x][pp];
+                        r0 = vfmaq_n_f32(r0, vld1q_f32(vp), wx);
+                        r1 = vfmaq_n_f32(r1, vld1q_f32(vp + 4), wx);
+                        r2 = vfmaq_n_f32(r2, vld1q_f32(vp + 8), wx);
+                        r3 = vfmaq_n_f32(r3, vld1q_f32(vp + 12), wx);
+                    }
+                    float *dst = a + (size_t)(k0 + x) * hd + i;
+                    vst1q_f32(dst, r0); vst1q_f32(dst + 4, r1); vst1q_f32(dst + 8, r2); vst1q_f32(dst + 12, r3);
+                }
+            }
+        }
+        for (int x = 0; x < kn; x++) {
+            float *dst = a + (size_t)(k0 + x) * hd;
+            for (int pp = lmin; pp < pe[x]; pp++) {
+                const float *vp = vc + (size_t)pp * kvd;
+                float wx = w[x][pp];
+                for (int i = 0; i < hd; i += 4) vst1q_f32(dst + i, vfmaq_n_f32(vld1q_f32(dst + i), vld1q_f32(vp + i), wx));
+            }
+        }
+    }
+}
+
+/* Folds one chunk's partial (pm, ps, pa) into the running (M, S, A); `first` initializes it. */
+static void attn_merge(float *M, float *S, float *A, float pm, float ps, const float *pa, int hd, int first) {
+    if (first) {
+        *M = pm;
+        *S = ps;
+        memcpy(A, pa, sizeof(float) * (size_t)hd);
+        return;
+    }
+    float nm = pm > *M ? pm : *M;
+    float fo = exp1(*M - nm), fn = exp1(pm - nm);
+    *S = *S * fo + ps * fn;
+    for (int i = 0; i < hd; i += 4)
+        vst1q_f32(A + i, vfmaq_n_f32(vmulq_n_f32(vld1q_f32(A + i), fo), vld1q_f32(pa + i), fn));
+    *M = nm;
 }
 
 typedef struct {
     nc_ctx_t *c;
     int layer, n, pos0;
+    int heads_per_item; /* 1, or the whole GQA group when there are enough token blocks */
     atomic_int next;
 } attn_job_t;
 
-/* One (token, head) per claim: causal softmax attention over the cache, GQA head sharing. */
+/* Query list of one item: tokens [t0, t0+nt) x heads [h0, h0+hpi), ordered by token. */
+static int attn_queries(const attn_job_t *j, int t0, int nt, int h0, int hpi, const float **q, int *len) {
+    const nc_model_t *m = j->c->m;
+    int nq = nt * hpi;
+    for (int k = 0; k < nq; k++) {
+        int t = t0 + k / hpi, h = h0 + k % hpi;
+        len[k] = j->pos0 + t + 1;
+        q[k] = j->c->q + (size_t)t * m->d_model + h * m->head_dim;
+    }
+    return nq;
+}
+
+/*
+ * Prompt processing: one item = a block of up to ATTN_TB tokens x
+ * heads_per_item heads sharing a KV head; chunks are processed in order and
+ * merged into a running state, then normalized.
+ */
 static void attn_worker(void *arg, int ith, int nth) {
     (void)nth;
     attn_job_t *j = arg;
     nc_ctx_t *c = j->c;
     const nc_model_t *m = c->m;
     int hd = m->head_dim, kvd = m->n_head_kv * hd, group = m->n_head / m->n_head_kv;
+    int hpi = j->heads_per_item, chunks = m->n_head / hpi;
     float scale = 1.0f / sqrtf((float)hd);
-    const float *kc = c->k_cache + (size_t)j->layer * c->n_ctx * kvd;
-    const float *vc = c->v_cache + (size_t)j->layer * c->n_ctx * kvd;
-    float *scores = c->scores + (size_t)ith * c->n_ctx;
-    int total = j->n * m->n_head;
+    float *sc = c->scores + (size_t)ith * c->attn_q * ATTN_CH;
+    float *st = c->attn_acc + (size_t)ith * 2 * c->attn_q * hd, *pa = st + (size_t)c->attn_q * hd;
+    float *sm = c->attn_ms + (size_t)ith * 4 * c->attn_q, *pms = sm + 2 * c->attn_q;
+    int total = (j->n + ATTN_TB - 1) / ATTN_TB * chunks;
     for (;;) {
         int item = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (item >= total) return;
-        int t = item / m->n_head, h = item % m->n_head, kvh = h / group;
-        int len = j->pos0 + t + 1;
-        const float *q = c->q + (size_t)t * m->d_model + h * hd;
-        float mx = -INFINITY;
-        for (int p = 0; p < len; p++) {
-            float s = dot_f32(q, kc + (size_t)p * kvd + kvh * hd, hd) * scale;
-            scores[p] = s;
-            if (s > mx) mx = s;
+        int t0 = item / chunks * ATTN_TB, h0 = item % chunks * hpi;
+        int nt = j->n - t0 < ATTN_TB ? j->n - t0 : ATTN_TB;
+        const float *q[ATTN_TB * 64];
+        int len[ATTN_TB * 64];
+        int nq = attn_queries(j, t0, nt, h0, hpi, q, len);
+        const float *kc = c->k_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)(h0 / group) * hd;
+        const float *vc = c->v_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)(h0 / group) * hd;
+        for (int p0 = 0; p0 < len[nq - 1]; p0 += ATTN_CH) {
+            attn_partial(q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
+            for (int k = 0; k < nq; k++)
+                if (len[k] > p0)
+                    attn_merge(&sm[2 * k], &sm[2 * k + 1], st + (size_t)k * hd, pms[2 * k], pms[2 * k + 1],
+                               pa + (size_t)k * hd, hd, p0 == 0);
         }
-        float sum = 0.0f;
-        for (int p = 0; p < len; p++) {
-            scores[p] = expf(scores[p] - mx);
-            sum += scores[p];
+        for (int k = 0; k < nq; k++) {
+            int t = t0 + k / hpi, h = h0 + k % hpi;
+            float *out = c->att + (size_t)t * m->d_model + h * hd;
+            float inv = 1.0f / sm[2 * k + 1];
+            for (int i = 0; i < hd; i += 4) vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(st + (size_t)k * hd + i), inv));
         }
-        float inv = 1.0f / sum;
+    }
+}
+
+/*
+ * Few tokens (decode): one item = (KV head, chunk) for all its query heads,
+ * so each K/V chunk is read once and long contexts spread over all threads.
+ * Partials go to part_ms/part_a; attn_merge_worker folds them in chunk order.
+ */
+static void attn_split_worker(void *arg, int ith, int nth) {
+    (void)nth;
+    attn_job_t *j = arg;
+    nc_ctx_t *c = j->c;
+    const nc_model_t *m = c->m;
+    int hd = m->head_dim, kvd = m->n_head_kv * hd, group = m->n_head / m->n_head_kv;
+    float scale = 1.0f / sqrtf((float)hd);
+    float *sc = c->scores + (size_t)ith * c->attn_q * ATTN_CH;
+    float *pa = c->attn_acc + (size_t)ith * 2 * c->attn_q * hd;
+    float *pms = c->attn_ms + (size_t)ith * 4 * c->attn_q;
+    int nch = (j->pos0 + j->n + ATTN_CH - 1) / ATTN_CH;
+    int total = m->n_head_kv * nch;
+    for (;;) {
+        int item = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (item >= total) return;
+        int kvh = item / nch, ch = item % nch, h0 = kvh * group;
+        const float *q[ATTN_TB * 64];
+        int len[ATTN_TB * 64];
+        int nq = attn_queries(j, 0, j->n, h0, group, q, len);
+        const float *kc = c->k_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)kvh * hd;
+        const float *vc = c->v_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)kvh * hd;
+        int p0 = ch * ATTN_CH;
+        attn_partial(q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
+        for (int k = 0; k < nq; k++) {
+            if (len[k] <= p0) continue;
+            int gq = (k / group) * m->n_head + h0 + k % group;
+            size_t slot = (size_t)gq * c->attn_chunks + ch;
+            c->part_ms[2 * slot] = pms[2 * k];
+            c->part_ms[2 * slot + 1] = pms[2 * k + 1];
+            memcpy(c->part_a + slot * hd, pa + (size_t)k * hd, sizeof(float) * (size_t)hd);
+        }
+    }
+}
+
+static void attn_merge_worker(void *arg, int ith, int nth) {
+    (void)ith;
+    (void)nth;
+    attn_job_t *j = arg;
+    nc_ctx_t *c = j->c;
+    const nc_model_t *m = c->m;
+    int hd = m->head_dim;
+    float st[MAX_HEAD_DIM];
+    for (;;) {
+        int gq = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (gq >= j->n * m->n_head) return;
+        int t = gq / m->n_head, h = gq % m->n_head, len = j->pos0 + t + 1;
+        float M = 0, S = 0;
+        for (int ch = 0; ch * ATTN_CH < len; ch++) {
+            size_t slot = (size_t)gq * c->attn_chunks + ch;
+            attn_merge(&M, &S, st, c->part_ms[2 * slot], c->part_ms[2 * slot + 1], c->part_a + slot * hd, hd, ch == 0);
+        }
         float *out = c->att + (size_t)t * m->d_model + h * hd;
-        for (int i = 0; i < hd; i += 4) {
-            float32x4_t acc = vdupq_n_f32(0.0f);
-            for (int p = 0; p < len; p++)
-                acc = vfmaq_n_f32(acc, vld1q_f32(vc + (size_t)p * kvd + kvh * hd + i), scores[p]);
-            vst1q_f32(out + i, vmulq_n_f32(acc, inv));
-        }
+        float inv = 1.0f / S;
+        for (int i = 0; i < hd; i += 4) vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(st + i), inv));
     }
 }
 
@@ -398,9 +690,20 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
         memcpy(c->k_cache + base, c->k, sizeof(float) * (size_t)n * kvd);
         memcpy(c->v_cache + base, c->v, sizeof(float) * (size_t)n * kvd);
 
-        attn_job_t job = {c, l, n, c->pos, 0};
-        atomic_init(&job.next, 0);
-        q4_pool_run(c->pool, attn_worker, &job);
+        if (n <= ATTN_TB) {
+            attn_job_t job = {c, l, n, c->pos, m->n_head / m->n_head_kv, 0};
+            atomic_init(&job.next, 0);
+            q4_pool_run(c->pool, attn_split_worker, &job);
+            atomic_store(&job.next, 0);
+            q4_pool_run(c->pool, attn_merge_worker, &job);
+        } else {
+            /* Group heads per item only when token blocks alone give every thread work. */
+            int nblk = (n + ATTN_TB - 1) / ATTN_TB;
+            int hpi = nblk * m->n_head_kv >= 2 * q4_pool_size(c->pool) ? m->n_head / m->n_head_kv : 1;
+            attn_job_t job = {c, l, n, c->pos, hpi, 0};
+            atomic_init(&job.next, 0);
+            q4_pool_run(c->pool, attn_worker, &job);
+        }
 
         matmul(c, &L->wo, c->att, n, c->h, 0);
         for (size_t i = 0; i < (size_t)n * d; i++) c->x[i] += c->h[i];
@@ -408,9 +711,10 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
         for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->x + (size_t)t * d, L->ffn_norm, d, m->norm_eps);
         matmul(c, &L->w_gate, c->h, n, c->gate, 0);
         matmul(c, &L->w_up, c->h, n, c->up, 1);
-        for (size_t i = 0; i < (size_t)n * f; i++) {
-            float g = c->gate[i];
-            c->gate[i] = g / (1.0f + expf(-g)) * c->up[i];
+        for (size_t i = 0; i < (size_t)n * f; i += 4) {
+            float32x4_t g = vld1q_f32(c->gate + i);
+            float32x4_t sg = vdivq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), exp_f32(vnegq_f32(g))));
+            vst1q_f32(c->gate + i, vmulq_f32(sg, vld1q_f32(c->up + i)));
         }
         matmul(c, &L->w_down, c->gate, n, c->h, 0);
         for (size_t i = 0; i < (size_t)n * d; i++) c->x[i] += c->h[i];

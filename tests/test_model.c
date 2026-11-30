@@ -1,0 +1,413 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../src/kernels/q4_dot.h"
+#include "../src/kernels/q8q8.h"
+#include "../src/model.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define EXPECT(cond, ...)                 \
+    do {                                  \
+        checks++;                         \
+        if (!(cond)) {                    \
+            failures++;                   \
+            printf("FAIL: " __VA_ARGS__); \
+            printf("\n");                 \
+        }                                 \
+    } while (0)
+
+/* Tiny qwen2 model: 2 layers, d_model 64, 4 query heads sharing 2 KV heads (head_dim 16). */
+enum { L = 2, D = 64, F = 128, H = 4, HKV = 2, HD = D / H, KVD = HKV * HD, V = 96, CTX = 512 };
+
+typedef struct {
+    uint8_t *p;
+    size_t len, cap;
+} buf_t;
+
+static void put(buf_t *b, const void *d, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2 + 64;
+        b->p = realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->len, d, n);
+    b->len += n;
+}
+static void u32(buf_t *b, uint32_t v) { put(b, &v, 4); }
+static void u64(buf_t *b, uint64_t v) { put(b, &v, 8); }
+static void str(buf_t *b, const char *s) { u64(b, strlen(s)); put(b, s, strlen(s)); }
+static void kv_u32(buf_t *b, const char *k, uint32_t v) { str(b, k); u32(b, 4); u32(b, v); }
+static void kv_f32(buf_t *b, const char *k, float v) { str(b, k); u32(b, 6); put(b, &v, 4); }
+
+typedef struct {
+    char name[64];
+    uint32_t type; /* 0 = F32, 2 = Q4_0, 8 = Q8_0, 1 = F16 (unsupported for matrices) */
+    uint64_t ne0, ne1;
+    void *data;
+    size_t nbytes;
+} tensor_t;
+
+static tensor_t tensors[64];
+static int n_tensors;
+
+static float frand(void) { return (float)rand() / (float)RAND_MAX * 2.0f - 1.0f; }
+
+static void add_f32(const char *name, uint64_t n, float base, float noise) {
+    tensor_t *t = &tensors[n_tensors++];
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->type = 0;
+    t->ne0 = n;
+    t->ne1 = 0;
+    t->nbytes = n * 4;
+    float *d = malloc(t->nbytes);
+    for (uint64_t i = 0; i < n; i++) d[i] = base + noise * frand();
+    t->data = d;
+}
+
+static void add_matrix(const char *name, uint32_t type, uint64_t cols, uint64_t rows) {
+    tensor_t *t = &tensors[n_tensors++];
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->type = type;
+    t->ne0 = cols;
+    t->ne1 = rows;
+    size_t nb = cols / 32 * rows;
+    if (type == 2) {
+        q4_block_t *b = malloc(nb * sizeof(*b));
+        for (size_t i = 0; i < nb; i++) {
+            for (int k = 0; k < 16; k++) b[i].qs[k] = (uint8_t)rand();
+            b[i].scale = (__fp16)(0.02f + 0.05f * (float)rand() / (float)RAND_MAX);
+        }
+        t->data = b;
+        t->nbytes = nb * sizeof(*b);
+    } else if (type == 8) {
+        q8_0_block_t *b = malloc(nb * sizeof(*b));
+        for (size_t i = 0; i < nb; i++) {
+            for (int k = 0; k < 32; k++) b[i].qs[k] = (int8_t)(rand() % 255 - 127);
+            b[i].scale = (__fp16)(0.002f + 0.004f * (float)rand() / (float)RAND_MAX);
+        }
+        t->data = b;
+        t->nbytes = nb * sizeof(*b);
+    } else {
+        t->nbytes = cols * rows * 2;
+        t->data = calloc(1, t->nbytes);
+    }
+}
+
+static void build_tensors(void) {
+    srand(77);
+    n_tensors = 0;
+    add_matrix("token_embd.weight", 2, D, V);
+    add_matrix("output.weight", 8, D, V);
+    add_f32("output_norm.weight", D, 1.0f, 0.1f);
+    for (int l = 0; l < L; l++) {
+        char n[64];
+#define T(s) (snprintf(n, sizeof(n), "blk.%d.%s", l, s), n)
+        add_f32(T("attn_norm.weight"), D, 1.0f, 0.1f);
+        add_f32(T("ffn_norm.weight"), D, 1.0f, 0.1f);
+        add_matrix(T("attn_q.weight"), 2, D, D);
+        add_matrix(T("attn_k.weight"), 2, D, KVD);
+        add_matrix(T("attn_v.weight"), 2, D, KVD);
+        add_matrix(T("attn_output.weight"), 2, D, D);
+        add_matrix(T("ffn_gate.weight"), 2, D, F);
+        add_matrix(T("ffn_up.weight"), 2, D, F);
+        add_matrix(T("ffn_down.weight"), 8, F, D);
+        add_f32(T("attn_q.bias"), D, 0.0f, 0.1f);
+        add_f32(T("attn_k.bias"), KVD, 0.0f, 0.1f);
+        add_f32(T("attn_v.bias"), KVD, 0.0f, 0.1f);
+#undef T
+    }
+}
+
+/* Writes a GGUF file; `skip`/`override` let callers produce broken variants. */
+static char *write_model(const char *arch, const char *skip, const char *override_name,
+                         uint32_t override_type, uint64_t override_rows, uint32_t head_count) {
+    buf_t b = {0};
+    int count = 0;
+    for (int i = 0; i < n_tensors; i++) count += !(skip && !strcmp(tensors[i].name, skip));
+    u32(&b, 0x46554747u);
+    u32(&b, 3);
+    u64(&b, (uint64_t)count);
+    u64(&b, 9);
+    char key[96];
+    str(&b, "general.architecture"); u32(&b, 8); str(&b, arch);
+#define K(s) (snprintf(key, sizeof(key), "%s.%s", arch, s), key)
+    kv_u32(&b, K("block_count"), L);
+    kv_u32(&b, K("embedding_length"), D);
+    kv_u32(&b, K("feed_forward_length"), F);
+    kv_u32(&b, K("attention.head_count"), head_count);
+    kv_u32(&b, K("attention.head_count_kv"), HKV);
+    kv_u32(&b, K("context_length"), CTX);
+    kv_f32(&b, K("attention.layer_norm_rms_epsilon"), 1e-6f);
+    kv_f32(&b, K("rope.freq_base"), 10000.0f);
+#undef K
+
+    uint64_t off = 0;
+    size_t sizes[64];
+    for (int i = 0; i < n_tensors; i++) {
+        tensor_t *t = &tensors[i];
+        if (skip && !strcmp(t->name, skip)) continue;
+        int ov = override_name && !strcmp(t->name, override_name);
+        uint32_t type = ov && override_type != 999 ? override_type : t->type;
+        uint64_t rows = ov && override_rows ? override_rows : t->ne1;
+        str(&b, t->name);
+        u32(&b, t->ne1 ? 2 : 1);
+        u64(&b, t->ne0);
+        if (t->ne1) u64(&b, rows);
+        u32(&b, type);
+        u64(&b, off);
+        size_t per_row = t->ne1 ? t->nbytes / t->ne1 : t->nbytes;
+        if (type != t->type) per_row = (size_t)t->ne0 * 2;
+        sizes[i] = t->ne1 ? per_row * rows : t->nbytes;
+        off += (sizes[i] + 31) / 32 * 32;
+    }
+    while (b.len % 32) put(&b, "\0", 1);
+    for (int i = 0; i < n_tensors; i++) {
+        tensor_t *t = &tensors[i];
+        if (skip && !strcmp(t->name, skip)) continue;
+        size_t n = sizes[i];
+        size_t have = t->nbytes < n ? t->nbytes : n;
+        put(&b, t->data, have);
+        for (size_t z = have; z < n; z++) put(&b, "\0", 1);
+        while (b.len % 32) put(&b, "\0", 1);
+    }
+
+    const char *tmpdir = getenv("TMPDIR");
+    char *path = malloc(512);
+    snprintf(path, 512, "%s/neoncoder_model_XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0 || write(fd, b.p, b.len) != (ssize_t)b.len) {
+        printf("cannot write temp model\n");
+        exit(1);
+    }
+    close(fd);
+    free(b.p);
+    return path;
+}
+
+static const tensor_t *find(const char *name) {
+    for (int i = 0; i < n_tensors; i++)
+        if (!strcmp(tensors[i].name, name)) return &tensors[i];
+    return NULL;
+}
+
+/* Dequantized matrix [rows][cols] in double, straight from the block format. */
+static double *dequant(const tensor_t *t) {
+    double *w = malloc(sizeof(double) * t->ne0 * t->ne1);
+    size_t nb = t->ne0 / 32 * t->ne1;
+    for (size_t i = 0; i < nb; i++) {
+        double *o = w + i * 32;
+        if (t->type == 2) {
+            const q4_block_t *b = (const q4_block_t *)t->data + i;
+            for (int k = 0; k < 16; k++) {
+                o[k] = ((b->qs[k] & 0x0F) - 8) * (double)b->scale;
+                o[16 + k] = ((b->qs[k] >> 4) - 8) * (double)b->scale;
+            }
+        } else {
+            const q8_0_block_t *b = (const q8_0_block_t *)t->data + i;
+            for (int k = 0; k < 32; k++) o[k] = b->qs[k] * (double)b->scale;
+        }
+    }
+    return w;
+}
+
+static void matvec(const tensor_t *t, const double *x, double *y) {
+    double *w = dequant(t);
+    for (uint64_t r = 0; r < t->ne1; r++) {
+        double s = 0;
+        for (uint64_t c = 0; c < t->ne0; c++) s += w[r * t->ne0 + c] * x[c];
+        y[r] = s;
+    }
+    free(w);
+}
+
+static void rms(const double *x, const float *w, double *out, int n) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    double sc = 1.0 / sqrt(ss / n + 1e-6);
+    for (int i = 0; i < n; i++) out[i] = x[i] * sc * w[i];
+}
+
+static void rope(double *v, int heads, int pos) {
+    for (int h = 0; h < heads; h++)
+        for (int i = 0; i < HD / 2; i++) {
+            double th = pos * pow(10000.0, -2.0 * i / HD), a = v[h * HD + i], b = v[h * HD + i + HD / 2];
+            v[h * HD + i] = a * cos(th) - b * sin(th);
+            v[h * HD + i + HD / 2] = a * sin(th) + b * cos(th);
+        }
+}
+
+/* Independent double-precision forward pass over all tokens; logits [n][V]. */
+static double *reference(const int32_t *ids, int n) {
+    double *x = calloc((size_t)n * D, sizeof(double)), *kc = calloc((size_t)L * n * KVD, sizeof(double));
+    double *vc = calloc((size_t)L * n * KVD, sizeof(double)), *logits = malloc(sizeof(double) * n * V);
+    double *emb = dequant(find("token_embd.weight"));
+    for (int t = 0; t < n; t++) memcpy(x + (size_t)t * D, emb + (size_t)ids[t] * D, sizeof(double) * D);
+    free(emb);
+    char nm[64];
+    for (int l = 0; l < L; l++) {
+#define T(s) (snprintf(nm, sizeof(nm), "blk.%d.%s", l, s), find(nm))
+        for (int t = 0; t < n; t++) {
+            double h[D], q[D], k[KVD], v[KVD], att[D], o[D];
+            rms(x + (size_t)t * D, T("attn_norm.weight")->data, h, D);
+            matvec(T("attn_q.weight"), h, q);
+            matvec(T("attn_k.weight"), h, k);
+            matvec(T("attn_v.weight"), h, v);
+            const float *bq = T("attn_q.bias")->data, *bk = T("attn_k.bias")->data, *bv = T("attn_v.bias")->data;
+            for (int i = 0; i < D; i++) q[i] += bq[i];
+            for (int i = 0; i < KVD; i++) k[i] += bk[i], v[i] += bv[i];
+            rope(q, H, t);
+            rope(k, HKV, t);
+            memcpy(kc + ((size_t)l * n + t) * KVD, k, sizeof(k));
+            memcpy(vc + ((size_t)l * n + t) * KVD, v, sizeof(v));
+            for (int hh = 0; hh < H; hh++) {
+                int kvh = hh / (H / HKV);
+                double *sc = malloc(sizeof(double) * (t + 1)), mx = -1e300, sum = 0;
+                for (int p = 0; p <= t; p++) {
+                    double s = 0;
+                    for (int i = 0; i < HD; i++) s += q[hh * HD + i] * kc[((size_t)l * n + p) * KVD + kvh * HD + i];
+                    sc[p] = s / sqrt((double)HD);
+                    if (sc[p] > mx) mx = sc[p];
+                }
+                for (int p = 0; p <= t; p++) sum += (sc[p] = exp(sc[p] - mx));
+                for (int i = 0; i < HD; i++) {
+                    double a = 0;
+                    for (int p = 0; p <= t; p++) a += sc[p] * vc[((size_t)l * n + p) * KVD + kvh * HD + i];
+                    att[hh * HD + i] = a / sum;
+                }
+                free(sc);
+            }
+            matvec(T("attn_output.weight"), att, o);
+            for (int i = 0; i < D; i++) x[(size_t)t * D + i] += o[i];
+            double g[F], u[F];
+            rms(x + (size_t)t * D, T("ffn_norm.weight")->data, h, D);
+            matvec(T("ffn_gate.weight"), h, g);
+            matvec(T("ffn_up.weight"), h, u);
+            for (int i = 0; i < F; i++) g[i] = g[i] / (1 + exp(-g[i])) * u[i];
+            matvec(T("ffn_down.weight"), g, o);
+            for (int i = 0; i < D; i++) x[(size_t)t * D + i] += o[i];
+        }
+#undef T
+    }
+    for (int t = 0; t < n; t++) {
+        double h[D];
+        rms(x + (size_t)t * D, find("output_norm.weight")->data, h, D);
+        matvec(find("output.weight"), h, logits + (size_t)t * V);
+    }
+    free(x); free(kc); free(vc);
+    return logits;
+}
+
+static double rel_rms(const float *a, const double *ref, size_t n) {
+    double se = 0, ss = 0;
+    for (size_t i = 0; i < n; i++) {
+        se += (a[i] - ref[i]) * (a[i] - ref[i]);
+        ss += ref[i] * ref[i];
+    }
+    return sqrt(se / ss);
+}
+
+/* All logits for ids, either in one call or one token at a time. */
+static float *run(nc_model_t *m, const int32_t *ids, int n, int threads, int precise, int one_by_one) {
+    char err[256];
+    nc_ctx_t *c = nc_ctx_create(m, CTX, threads, precise, err, sizeof(err));
+    float *out = malloc(sizeof(float) * (size_t)n * V);
+    if (one_by_one) {
+        for (int t = 0; t < n; t++) {
+            nc_eval(c, &ids[t], 1, 0);
+            memcpy(out + (size_t)t * V, nc_logits(c), sizeof(float) * V);
+        }
+    } else {
+        nc_eval(c, ids, n, 1);
+        memcpy(out, nc_logits(c), sizeof(float) * (size_t)n * V);
+    }
+    nc_ctx_free(c);
+    return out;
+}
+
+static void expect_load_error(const char *what, char *path, const char *needle) {
+    char err[256] = "";
+    nc_model_t *m = nc_model_load(path, err, sizeof(err));
+    EXPECT(m == NULL && strstr(err, needle), "%s: expected error containing '%s', got '%s'", what,
+           needle, m ? "(loaded)" : err);
+    nc_model_free(m);
+    unlink(path);
+    free(path);
+}
+
+int main(void) {
+    build_tensors();
+    char *path = write_model("qwen2", NULL, NULL, 999, 0, H);
+    char err[256];
+    nc_model_t *m = nc_model_load(path, err, sizeof(err));
+    EXPECT(m != NULL, "load: %s", err);
+    if (!m) return 1;
+    EXPECT(m->n_layer == L && m->d_model == D && m->n_head == H && m->n_head_kv == HKV &&
+               m->head_dim == HD && m->n_vocab == V && m->output.type == 8,
+           "hyperparameters");
+
+    /* 150 tokens: crosses the 64-token batch and 64-position attention chunk boundaries. */
+    enum { N = 150 };
+    int32_t ids[N];
+    srand(5);
+    for (int i = 0; i < N; i++) ids[i] = rand() % V;
+    double *ref = reference(ids, N);
+
+    float *base[2];
+    for (int precise = 0; precise <= 1; precise++) {
+        base[precise] = run(m, ids, N, 4, precise, 0);
+        double e = rel_rms(base[precise], ref, (size_t)N * V);
+        double limit = precise ? 1e-5 : 5e-2;
+        EXPECT(e < limit, "%s vs double reference: rel RMS %.2e (limit %.0e)", precise ? "precise" : "int8", e, limit);
+        printf("%-7s vs double reference: rel RMS %.2e\n", precise ? "precise" : "int8", e);
+        const int threads[] = {1, 3, 4, 8};
+        for (int ti = 0; ti < 4; ti++)
+            for (int obo = 0; obo <= 1; obo++) {
+                if (threads[ti] == 4 && !obo) continue;
+                float *o = run(m, ids, N, threads[ti], precise, obo);
+                EXPECT(!memcmp(o, base[precise], sizeof(float) * N * V),
+                       "%s, %d threads, %s: not bitwise equal to batched 4-thread run",
+                       precise ? "precise" : "int8", threads[ti], obo ? "one token at a time" : "batched");
+                free(o);
+            }
+    }
+
+    nc_ctx_t *c = nc_ctx_create(m, 16, 2, 0, err, sizeof(err));
+    int32_t bad[2] = {V, 0}, neg = -1;
+    EXPECT(nc_eval(c, bad, 1, 0) == -1 && nc_eval(c, &neg, 1, 0) == -1 && nc_pos(c) == 0,
+           "out-of-range token ids must fail without advancing");
+    EXPECT(nc_eval(c, ids, 0, 0) == -1, "n = 0 must fail");
+    EXPECT(nc_eval(c, ids, 17, 0) == -1 && nc_pos(c) == 0, "prompt longer than n_ctx must fail");
+    EXPECT(nc_eval(c, ids, 16, 0) == 0 && nc_pos(c) == 16 && nc_eval(c, ids, 1, 0) == -1,
+           "context full must fail");
+    float first[V];
+    nc_reset(c);
+    nc_eval(c, ids, 10, 0);
+    memcpy(first, nc_logits(c), sizeof(first));
+    nc_reset(c);
+    EXPECT(nc_pos(c) == 0 && nc_eval(c, ids, 10, 0) == 0 && !memcmp(first, nc_logits(c), sizeof(first)),
+           "reset then re-evaluating gives identical logits");
+    nc_ctx_free(c);
+
+    free(base[0]);
+    free(base[1]);
+    free(ref);
+    nc_model_free(m);
+    unlink(path);
+    free(path);
+
+    expect_load_error("wrong architecture", write_model("llama", NULL, NULL, 999, 0, H), "unsupported architecture");
+    expect_load_error("missing tensor", write_model("qwen2", "blk.1.ffn_up.weight", NULL, 999, 0, H), "missing tensor 'blk.1.ffn_up.weight'");
+    expect_load_error("wrong shape", write_model("qwen2", NULL, "blk.0.attn_k.weight", 999, 3 * KVD, H), "blk.0.attn_k.weight");
+    expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q8_0 and Q6_K");
+    expect_load_error("head counts", write_model("qwen2", NULL, NULL, 999, 0, 3), "head counts");
+
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}
