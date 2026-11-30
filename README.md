@@ -1,8 +1,17 @@
 # neoncoder
 
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+![Language: C](https://img.shields.io/badge/language-C11-blue.svg)
+![SIMD: NEON](https://img.shields.io/badge/SIMD-ARM%20NEON-informational.svg)
+![Platform: AArch64](https://img.shields.io/badge/platform-AArch64-lightgrey.svg)
+
 A zero-dependency, hand-tuned NEON inference engine for running coding-capable
-LLMs efficiently on AArch64 CPUs — Apple Silicon, ARM Linux (Raspberry Pi,
-servers), AWS Graviton, and Android.
+LLMs efficiently on AArch64 CPUs, targeting macOS on Apple Silicon and
+AArch64 Linux (Raspberry Pi, ARM servers, AWS Graviton).
+
+**Suggested GitHub topics** (set under repo Settings → Topics once pushed):
+`neon` `arm64` `aarch64` `simd` `llm-inference` `quantization` `c`
+`apple-silicon` `edge-ai` `zero-dependency`
 
 ## Why this exists
 
@@ -14,9 +23,13 @@ head against llama.cpp on a real coding model**, in the spirit of
 [llm.asm](https://github.com/alesha-pro/llm.asm) (a 24 KB bare-metal OS that
 runs Qwen3-0.6B inference in hand-written x86-64 assembly).
 
-NEON is the same instruction set across Apple Silicon, Android, Graviton, and
-ARM Linux — AArch64's SIMD ISA doesn't change per vendor. So the kernels are
-written once; only the build/OS integration differs per target.
+NEON is the same instruction set on Apple Silicon and on AArch64 Linux
+machines — AArch64's SIMD ISA doesn't change per vendor. So the kernels are
+written once; only the build/OS integration differs between macOS and Linux.
+
+Other NEON inference engines (llama.cpp, PicoLM, axon-infer) are used as
+yardsticks for accuracy and performance, not as sources: no code is copied
+from them.
 
 ## Target model
 
@@ -26,49 +39,203 @@ not a toy, so any performance claim here is checkable against public numbers.
 
 ## Status
 
-**v0 — kernel bring-up.** Starting from the bottom: the quantized dot-product
-kernel that every matmul in the model reduces to. Nothing model-level works
-yet.
+**v0.9 — generates text, verified against llama.cpp.** Kernels, thread
+pool, GGUF loader, Qwen2 forward pass, tokenizer and the command-line
+generator work and are checked against independent references (see
+[Testing](#testing)). What's left for v1 is the 7B speed benchmark.
 
-- [x] 4-bit block-quantized dot product: scalar reference + NEON intrinsics,
-      with a correctness check and throughput benchmark
-      (`bench/bench_matmul.c`)
-- [ ] Full quantized matmul (tiled, multi-threaded) built on the dot kernel
-- [ ] Model loader (GGUF-compatible quantized weights)
-- [ ] Transformer forward pass (attention, MLP, KV cache) on top of the
-      matmul kernel
-- [ ] Tokenizer
-- [ ] End-to-end generation benchmark vs. llama.cpp on Qwen2.5-Coder-7B,
-      same quantization, same machine
-- [ ] Linux / Graviton build target
-- [ ] Android build target
+- [x] Quantized kernels, NEON with plain-C references, multi-threaded:
+      Q4_0, Q8_0 and Q6_K weights, each with fp32 or int8 activations
+      (`SDOT`, with a fallback for CPUs without it).
+      Weight blocks are byte-compatible with GGUF, so weights are used in
+      place from the memory-mapped file.
+- [x] Persistent thread pool (`src/pool.c`): workers spin briefly between
+      calls and then sleep; rows are handed out dynamically so slower
+      efficiency cores don't hold up the rest.
+- [x] GGUF loader (`src/gguf.c`): bounds-checks every length, count and
+      offset, so malformed files fail with a message instead of reading out
+      of bounds. `gguf_inspect` prints a file's contents.
+- [x] Qwen2 forward pass (`src/model.c`): embedding, RMSNorm, attention with
+      NEOX RoPE, grouped-query heads and a KV cache, SwiGLU MLP, output
+      projection; batched prompt processing; `--precise` mode keeps fp32
+      activations everywhere.
+- [x] Tokenizer (`src/tokenizer.c`): byte-level BPE with the Qwen2
+      pre-tokenizer and NFC normalization, written from scratch; token ids
+      identical to Hugging Face's tokenizer on 6,285 test strings (code,
+      Unicode, chat templates, random text), exact round-trip on 9,285
+- [x] Generation loop and CLI: `neoncoder -m model.gguf -p "..."`, greedy or
+      temperature / top-k / top-p sampling, `--chat` for the ChatML format
+- [x] Output compared with llama.cpp on the same model and tokens:
+      identical next-token choices and matching greedy text (see
+      [Against llama.cpp](#against-llamacpp))
+- [ ] Speed benchmark vs. llama.cpp on Qwen2.5-Coder-7B (needs ~4.4 GB of
+      free RAM for a fair run)
+- [ ] `neoncoder serve`: OpenAI-compatible local HTTP API so coding tools
+      (Aider, Continue, Claude Code via a proxy such as FCC) can use it as a
+      backend
+- [ ] Linux performance on real hardware (Raspberry Pi / Graviton)
+
+## Testing
+
+Everything below is reproducible: `make test` runs the unit tests, and
+`tools/verify/run.sh model.gguf` runs the model-level checks (needs Python
+with `pip install gguf numpy`). "Independent reference" means code that
+shares nothing with neoncoder: the `gguf` Python package (from the
+llama.cpp project) for file parsing and weight decoding, and a separate
+float64 NumPy implementation of the model for the forward pass.
+
+### Unit tests (`make test`)
+
+| What | How | Result |
+|---|---|---|
+| Q4_0 matmul, fp32 activations | exact double reference from the format spec, error bound derived from fp32 rounding; odd block counts, extreme values, NaN, 1-1000 rows, 1-8 tokens | 256 checks pass; worst error ~1% of the rounding bound |
+| Thread pool | every worker runs exactly once per call (2000 runs x 7 pool sizes), wake-up after sleeping, create/destroy churn, 256-thread clamp; output bitwise identical for every thread count | pass; no data races under ThreadSanitizer |
+| Q4_0, Q8_0, Q6_K kernels, fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs | 156 checks pass; int8 error vs exact ~0.4% typical, ~1.2% with outliers; fp32 path ~2e-7 |
+| Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
+| GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |
+| Sanitizers and platforms | AddressSanitizer, UBSan, ThreadSanitizer; macOS (Apple Clang 21) and AArch64 Linux (GCC 11, Clang 14), with and without `SDOT` | all clean |
+
+### Real model files
+
+Each model was downloaded from Hugging Face, its SHA-256 checked against
+the published hash, verified, and then deleted to save space.
+
+| Model file | Architecture | Loader vs `gguf` package | Our kernels on its real weights vs `gguf` decoding | Forward pass vs float64 reference |
+|---|---|---|---|---|
+| Qwen2.5-Coder-0.5B-Instruct Q4_0 (Qwen, 0.43 GB) | qwen2 | 291 tensors, 26 metadata keys: identical | 16 tensors (Q4_0 + Q8_0 output): fp32 path 1.7e-7, int8 path 1.4% | precise: 1.4e-6, top-1 100%; int8: 1.9% mean, top-1 100%, top-5 98% |
+| Qwen2.5-Coder-7B-Instruct Q4_0 (Qwen, 4.43 GB) | qwen2 | 339 tensors, 29 keys: identical | 16 tensors (Q4_0 + Q6_K output): fp32 path 3.0e-7, int8 path 1.2% | precise: 1.1e-6, top-1 100%; int8: 0.8% mean, top-1 100%, top-5 100% |
+| DeepSeek-Coder-1.3B-Instruct Q4_0 (TheBloke, 0.78 GB) | llama | 219 tensors, 22 keys: identical | 15 Q4_0 tensors: fp32 path 1.8e-7, int8 path 1.5% | not run (llama architecture not wired into the model yet) |
+| Inkling 2 Mini IQ2_XXS (Xylolabs, 8.49 GB) | inkling2_loop (MoE, looped) | 744 tensors, 63 keys: identical (53 tensors use types neoncoder doesn't implement; reported as such) | 7 Q8_0/Q6_K tensors: fp32 path 2.8e-7, int8 path 1.7% | not run: architecture and tokenizer rejected with a clear message (v3 work) |
+
+Relative errors are RMS over all outputs; "top-1" is how often our most
+likely next token equals the reference's, over a 34-token code prompt.
+Token-by-token evaluation through the KV cache gives bitwise the same
+logits as evaluating the prompt in one batch.
+
+Inkling's file uses tensor types newer than the released `gguf` Python
+package (0.19.0), which crashes on it; neoncoder's loader opens it and
+labels those tensors as unsupported. The comparison used the newer `gguf-py`
+from llama.cpp's source tree.
+
+What these checks found and fixed along the way: a Linux-only build break
+(`size_t`, `-lm`), `SDOT` silently disabled by default Linux compiler
+flags, a misaligned-data case in the loader (GGUF allows alignment 1),
+an out-of-bounds error-message print on hostile files, and a wrong block
+size for the rarely used Q8_1 type.
+
+### Against llama.cpp
+
+llama.cpp (tag b12845, CPU backend, built from source) was run on the same
+Qwen2.5-Coder-0.5B Q4_0 file and the same token ids. It is an independent
+implementation of the architecture, so agreement here also confirms the
+float64 reference itself.
+
+Logits over a 34-token code prompt, each engine against exact float64 math:
+
+| Engine | rel. RMS error | KL divergence (mean / max) | top-1 token |
+|---|---|---|---|
+| neoncoder `--precise` | 0.00008% | 4e-12 / 1e-11 | 100% |
+| llama.cpp, exact settings (`--no-fa`, fp32 KV cache) | 1.6% | 1.3e-3 / 1.5e-2 | 100% |
+| neoncoder default (int8 activations) | 1.9% | 1.4e-3 / 9.9e-3 | 100% |
+| llama.cpp, default settings | 2.1% | 2.8e-3 / 2.3e-2 | 100% |
+
+Greedy generation, token by token (128 tokens max, same prompt tokens —
+our tokenizer and llama.cpp's produced identical prompt ids in every case):
+
+| Prompt | neoncoder default | neoncoder `--precise` |
+|---|---|---|
+| `def fibonacci(n):` (completion) | identical, 128/128 | identical, 128/128 |
+| chat: reverse a string in C | identical, 128/128 | first 22 identical |
+| chat: what is a mutex | identical to end of answer | identical to end of answer |
+| chat: Python prime check | first 108 identical | identical, 128/128 |
+| chat: bash line count | identical, 128/128 | first 29 identical |
+
+Every divergence was checked against the float64 reference: each happens
+where the two candidate tokens' logits are within 0.03-0.06 of each other
+(out of ~19), so rounding decides. In both `--precise` divergences
+neoncoder picked the token exact math prefers; in the int8 one, llama.cpp
+did.
+
+### Kernel speed
+
+Apple M1 (4 performance + 4 efficiency cores, ~68 GB/s memory), idle
+machine, Qwen2.5-7B layer shapes, best thread count; int8 times include
+quantizing the activations (`bench_q4_matmul`):
+
+| Layer | fp32 activations | int8 activations + `SDOT` |
+|---|---|---|
+| 512 x 3584 (K/V projection), 1 token | 44 us | 14 us |
+| 18944 x 3584 (MLP), 1 token | 1.4 ms | 0.71-0.74 ms (~52 GB/s) |
+| 18944 x 3584 (MLP), 8 tokens | 10.5 ms | 3.2 ms (~335 GFLOP/s) |
+
+Single-token matvec on the int8 path reaches ~75-80% of the M1's memory
+bandwidth on 4 threads, so it is now limited by memory, not compute.
+
+### Known limits found in testing
+
+- **Memory:** the 7B model needs ~4.4 GB of free RAM to stay cached. On a
+  16 GB Mac with other heavy apps (here, a Docker VM) it was evicted and
+  re-read from SSD for every token (~6 s/token). Speed numbers will only be
+  published from runs with enough free memory.
+- **Docker on macOS** gave misleading NEON timings (NEON slower than
+  scalar); Linux performance must come from real hardware.
 
 ## Roadmap
 
 1. **v1 (Apple Silicon)** — working end-to-end inference for
    Qwen2.5-Coder-7B-Instruct, quantized to fit 16 GB unified memory, with
    reproducible benchmarks against llama.cpp on the same hardware. This is
-   the artifact worth sharing publicly.
-2. **v2 (cross-platform)** — same kernels, add Linux/Graviton and Android
-   build targets and packaging, now that there's something working to port.
-3. **v3 (bigger models)** — once the dense 7B pipeline is solid, test
-   against larger models on bigger machines, e.g.
-   [Inkling 2 Mini](https://huggingface.co/Xylolabs/Inkling-2-Mini-GGUF)
-   (26B, MoE + looped-transformer architecture). This needs real new work,
-   not just a config change: MoE expert routing/dispatch in the forward
-   pass, and memory/offload handling for weights that no longer fit in one
-   machine's unified memory the way the 7B dense model does. The loader and
-   matmul kernel are being kept model-size-agnostic now so that work is
-   additive later rather than a rewrite.
+   the artifact worth sharing publicly. The smaller
+   [Qwen2.5-Coder-1.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct)
+   and [3B](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct) siblings
+   (same architecture and tokenizer) serve as faster bring-up targets while
+   the forward pass is being debugged.
+2. **v2 (Linux)** — same kernels on AArch64 Linux (Raspberry Pi, Graviton),
+   with packaging, now that there's something working to port. The 1.5B/3B
+   models are the realistic targets for a Raspberry Pi. Other platforms
+   (e.g. Android) are out of scope.
+   Performance must be measured on real hardware: virtualized Linux (e.g.
+   Docker on macOS) gave misleading NEON numbers in testing.
+3. **v3 (bigger models)** — once the dense 7B pipeline is solid, move to
+   mixture-of-experts models in two steps:
+   - [Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
+     (30B total / 3.3B active, Apache 2.0) — a standard MoE that still fits
+     in roughly 16 GB when 4-bit quantized, so expert routing can be built
+     and validated on the same machine as v1.
+   - [Inkling 2 Mini](https://huggingface.co/Xylolabs/Inkling-2-Mini-GGUF)
+     (26B, MoE + looped-transformer architecture) on bigger machines.
+
+   This needs real new work, not just a config change: MoE expert
+   routing/dispatch in the forward pass, and memory/offload handling for
+   weights that no longer fit in one machine's unified memory the way the 7B
+   dense model does. The loader and matmul kernel are being kept
+   model-size-agnostic now so that work is additive later rather than a
+   rewrite.
 
 ## Building
 
 ```sh
-make run
+make                 # builds neoncoder, tests, benchmarks and tools
+make test            # kernels, thread pool, GGUF loader, tokenizer
+./neoncoder -m models/qwen2.5-coder-0.5b-q4_0/model.gguf -p "def fibonacci(n):"
+./neoncoder -m model.gguf --chat -p "Write a C function that reverses a string"
+./gguf_inspect model.gguf [--tensors]   # metadata, tensor types and sizes
+make run             # kernel benchmarks
 ```
 
-Builds and runs `bench_matmul`, which checks the NEON kernel against the
-scalar reference for correctness and reports throughput for both.
+`./neoncoder` with no arguments lists its options (`-n`, `-t`, `-c`,
+`--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`, `--ids`).
+
+Models are not included. Qwen publishes GGUF builds on Hugging Face (no
+account needed), e.g. `qwen2.5-coder-7b-instruct-q4_0.gguf` from
+[Qwen/Qwen2.5-Coder-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF);
+put them under `models/`, which is git-ignored.
+
+Builds target the host CPU (`-mcpu=native`) so `SDOT` is used where it
+exists. If the compiler can't detect the CPU, set it explicitly, e.g.
+`make ARCH=-march=armv8.2-a+dotprod` (Graviton2+, Raspberry Pi 5) or
+`make ARCH=-mcpu=cortex-a72` (Raspberry Pi 4, no `SDOT`). `make test` prints
+which integer kernel was built.
 
 ## License
 

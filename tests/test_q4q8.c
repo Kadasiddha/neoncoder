@@ -1,0 +1,324 @@
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/kernels/q4_matmul.h"
+#include "../src/kernels/q4q8.h"
+#include "../src/kernels/q8q8.h"
+#include "../src/kernels/q6k.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define EXPECT(cond, ...)                 \
+    do {                                  \
+        checks++;                         \
+        if (!(cond)) {                    \
+            failures++;                   \
+            printf("FAIL: " __VA_ARGS__); \
+            printf("\n");                 \
+        }                                 \
+    } while (0)
+
+static double ref_weight(const q4_block_t *b, int j) {
+    int q = j < Q4_BLOCK_BYTES ? (b->qs[j] & 0x0F) : (b->qs[j - Q4_BLOCK_BYTES] >> 4);
+    return (double)(q - 8) * (double)b->scale;
+}
+
+static float frand(void) { return (float)(rand() % 2000 - 1000) / 1000.0f; }
+
+typedef enum { ACTS_UNIFORM, ACTS_OUTLIERS, ACTS_TINY } acts_t;
+static const char *acts_name[] = {"uniform", "outliers", "tiny"};
+
+static void fill(q4_block_t *w, size_t nblk, float *x, size_t nx, acts_t mode) {
+    for (size_t b = 0; b < nblk; b++) {
+        for (int i = 0; i < Q4_BLOCK_BYTES; i++) w[b].qs[i] = (uint8_t)(rand() & 0xFF);
+        w[b].scale = (__fp16)(0.01f + (float)(rand() % 100) / 1000.0f);
+    }
+    for (size_t i = 0; i < nx; i++) {
+        float v = frand();
+        /* Transformer activations carry rare large outliers; 1 in 64 here, 40x larger. */
+        if (mode == ACTS_OUTLIERS && rand() % 64 == 0) v *= 40.0f;
+        if (mode == ACTS_TINY) v *= 1e-6f;
+        x[i] = v;
+    }
+}
+
+static void check_quantize(acts_t mode) {
+    const int n = 3, cols = 4096, nb = cols / Q4_BLOCK_WEIGHTS;
+    float *x = malloc(sizeof(float) * n * cols);
+    q8_block_t *qs = malloc(sizeof(q8_block_t) * n * nb);
+    q8_block_t *qn = malloc(sizeof(q8_block_t) * n * nb);
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_scalar(x, n, cols, qs);
+    q8_quantize_neon(x, n, cols, qn);
+    EXPECT(memcmp(qs, qn, sizeof(q8_block_t) * n * nb) == 0,
+           "quantize %s: scalar and NEON blocks differ", acts_name[mode]);
+
+    /* Round-to-nearest: each element is within half a step of its original value. */
+    int over = 0;
+    for (int b = 0; b < n * nb; b++)
+        for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) {
+            double err = fabs((double)qn[b].qs[i] * qn[b].scale - x[b * Q4_BLOCK_WEIGHTS + i]);
+            if (err > 0.5 * qn[b].scale * (1 + 1e-5) + 1e-30) over++;
+        }
+    EXPECT(over == 0, "quantize %s: %d elements off by more than half a step", acts_name[mode],
+           over);
+    free(x); free(qs); free(qn);
+}
+
+static void check_special_quantize(void) {
+    float x[Q4_BLOCK_WEIGHTS] = {0};
+    q8_block_t a, b;
+    q8_quantize_scalar(x, 1, Q4_BLOCK_WEIGHTS, &a);
+    q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    int zeros = a.scale == 0.0f && b.scale == 0.0f;
+    for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) zeros &= a.qs[i] == 0 && b.qs[i] == 0;
+    EXPECT(zeros, "all-zero block should quantize to scale 0, all zeros");
+
+    for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) x[i] = (float)(i - 16) / 16.0f;
+    x[5] = 1.0f;
+    q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    EXPECT(b.qs[5] == 127 && b.qs[0] == -127, "max element should map to +/-127 (got %d, %d)",
+           b.qs[5], b.qs[0]);
+
+    x[9] = NAN;
+    q8_quantize_scalar(x, 1, Q4_BLOCK_WEIGHTS, &a);
+    q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    EXPECT(isnan(a.scale) && isnan(b.scale), "NaN input should give NaN scale (%g, %g)",
+           a.scale, b.scale);
+}
+
+/*
+ * Exact result in double, plus two error budgets for the int8 path:
+ * activation rounding (sum over blocks of half a step times sum|w|) and fp32
+ * accumulation (cols * eps * sum|w*x|).
+ */
+static void reference(const q4_block_t *w, int rows, int cols, const float *x,
+                      const q8_block_t *xq, int n, double *exact, double *bound) {
+    int nb = cols / Q4_BLOCK_WEIGHTS;
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            double s = 0, abs_wx = 0, quant = 0;
+            for (int b = 0; b < nb; b++) {
+                const q4_block_t *blk = &w[(size_t)r * nb + b];
+                double abs_w = 0;
+                for (int j = 0; j < Q4_BLOCK_WEIGHTS; j++) {
+                    double wv = ref_weight(blk, j);
+                    double xv = x[(size_t)t * cols + b * Q4_BLOCK_WEIGHTS + j];
+                    s += wv * xv;
+                    abs_wx += fabs(wv * xv);
+                    abs_w += fabs(wv);
+                }
+                quant += 0.5 * xq[(size_t)t * nb + b].scale * abs_w;
+            }
+            exact[(size_t)t * rows + r] = s;
+            bound[(size_t)t * rows + r] = quant * (1 + 1e-5) + 2.0 * cols * FLT_EPSILON * (abs_wx + quant) + 1e-30;
+        }
+}
+
+static q4_pool_t *pool8;
+
+static void check_matmul(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / Q4_BLOCK_WEIGHTS;
+    size_t ny = (size_t)n * rows;
+    q4_block_t *w = malloc(sizeof(q4_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    double *exact = malloc(sizeof(double) * ny), *bound = malloc(sizeof(double) * ny);
+    float *yf = malloc(sizeof(float) * ny), *ys = malloc(sizeof(float) * ny);
+    float *yn = malloc(sizeof(float) * ny), *yp = malloc(sizeof(float) * ny);
+    fill(w, (size_t)rows * nb, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    reference(w, rows, cols, x, xq, n, exact, bound);
+
+    q4_matmul_neon(w, rows, cols, x, n, yf, NULL);
+    q4q8_matmul_scalar(w, rows, cols, xq, n, ys);
+    q4q8_matmul_neon(w, rows, cols, xq, n, yn, NULL);
+    q4q8_matmul_neon(w, rows, cols, xq, n, yp, pool8);
+
+    int out_s = 0, out_n = 0;
+    double se_f = 0, se_q = 0, ss = 0, worst_frac = 0;
+    for (size_t i = 0; i < ny; i++) {
+        out_s += fabs(ys[i] - exact[i]) > bound[i];
+        out_n += fabs(yn[i] - exact[i]) > bound[i];
+        double frac = fabs(yn[i] - exact[i]) / bound[i];
+        if (frac > worst_frac) worst_frac = frac;
+        se_f += (yf[i] - exact[i]) * (yf[i] - exact[i]);
+        se_q += (yn[i] - exact[i]) * (yn[i] - exact[i]);
+        ss += exact[i] * exact[i];
+    }
+    EXPECT(out_s == 0, "q4q8 scalar %dx%d n=%d %s: %d outputs outside error budget", rows, cols,
+           n, acts_name[mode], out_s);
+    EXPECT(out_n == 0, "q4q8 neon %dx%d n=%d %s: %d outputs outside error budget", rows, cols, n,
+           acts_name[mode], out_n);
+    EXPECT(memcmp(yn, yp, sizeof(float) * ny) == 0,
+           "q4q8 neon %dx%d n=%d %s: pooled result not bitwise equal to single-threaded", rows,
+           cols, n, acts_name[mode]);
+    double rel_f = sqrt(se_f / ss), rel_q = sqrt(se_q / ss);
+    printf("%5dx%-5d n=%d %-8s  relative RMS error vs exact: fp32 path %.2e  int8 path %.2e"
+           "  (worst %.0f%% of budget)\n",
+           rows, cols, n, acts_name[mode], rel_f, rel_q, 100 * worst_frac);
+    /*
+     * Regression guard, set from measurement with ~1.5x headroom: int8 activations cost
+     * ~0.35-0.5% RMS on uniform data and ~1.1-1.2% with outliers. Skipped for tiny
+     * outputs where RMS over a handful of values is noise.
+     */
+    double limit = mode == ACTS_OUTLIERS ? 2e-2 : 7.5e-3;
+    if (ny >= 64)
+        EXPECT(rel_q < limit, "%s: int8 path RMS error %.2e above %.1e", acts_name[mode], rel_q,
+               limit);
+    free(w); free(x); free(xq); free(exact); free(bound); free(yf); free(ys); free(yn); free(yp);
+}
+
+/* Q8_0 weights x int8 activations, against an exact double reference with the same budget. */
+static void check_q8_weights(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / Q4_BLOCK_WEIGHTS;
+    size_t ny = (size_t)n * rows;
+    q8_0_block_t *w = malloc(sizeof(q8_0_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    float *ys = malloc(sizeof(float) * ny), *yn = malloc(sizeof(float) * ny), *yp = malloc(sizeof(float) * ny);
+    float *yfs = malloc(sizeof(float) * ny), *yfn = malloc(sizeof(float) * ny), *yfp = malloc(sizeof(float) * ny);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) w[b].qs[i] = (int8_t)(rand() % 255 - 127);
+        w[b].scale = (__fp16)(1e-4f + (float)(rand() % 100) / 1e5f);
+    }
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    q8q8_matmul_scalar(w, rows, cols, xq, n, ys);
+    q8q8_matmul_neon(w, rows, cols, xq, n, yn, NULL);
+    q8q8_matmul_neon(w, rows, cols, xq, n, yp, pool8);
+    q8f_matmul_scalar(w, rows, cols, x, n, yfs);
+    q8f_matmul_neon(w, rows, cols, x, n, yfn, NULL);
+    q8f_matmul_neon(w, rows, cols, x, n, yfp, pool8);
+
+    int out_s = 0, out_n = 0, out_f = 0;
+    double se = 0, sef = 0, ss = 0;
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            double exact = 0, abs_wx = 0, quant = 0;
+            for (int b = 0; b < nb; b++) {
+                const q8_0_block_t *blk = &w[(size_t)r * nb + b];
+                double abs_w = 0;
+                for (int j = 0; j < Q4_BLOCK_WEIGHTS; j++) {
+                    double wv = (double)blk->qs[j] * (double)blk->scale;
+                    double xv = x[(size_t)t * cols + b * Q4_BLOCK_WEIGHTS + j];
+                    exact += wv * xv;
+                    abs_wx += fabs(wv * xv);
+                    abs_w += fabs(wv);
+                }
+                quant += 0.5 * xq[(size_t)t * nb + b].scale * abs_w;
+            }
+            double bound = quant * (1 + 1e-5) + 2.0 * cols * FLT_EPSILON * (abs_wx + quant) + 1e-30;
+            size_t i = (size_t)t * rows + r;
+            out_s += fabs(ys[i] - exact) > bound;
+            out_n += fabs(yn[i] - exact) > bound;
+            double fbound = (double)cols * FLT_EPSILON * abs_wx + 1e-30;
+            out_f += fabs(yfs[i] - exact) > fbound || fabs(yfn[i] - exact) > fbound;
+            se += (yn[i] - exact) * (yn[i] - exact);
+            sef += (yfn[i] - exact) * (yfn[i] - exact);
+            ss += exact * exact;
+        }
+    EXPECT(out_s == 0 && out_n == 0, "q8q8 %dx%d n=%d %s: %d scalar / %d neon outputs outside budget",
+           rows, cols, n, acts_name[mode], out_s, out_n);
+    EXPECT(memcmp(yn, yp, sizeof(float) * ny) == 0, "q8q8 %dx%d: pooled not bitwise equal", rows, cols);
+    EXPECT(out_f == 0, "q8f %dx%d n=%d %s: %d fp32-path outputs outside fp32 rounding bound", rows,
+           cols, n, acts_name[mode], out_f);
+    EXPECT(memcmp(yfn, yfp, sizeof(float) * ny) == 0, "q8f %dx%d: pooled not bitwise equal", rows, cols);
+    printf("%5dx%-5d n=%d %-8s  Q8_0 weights, rel RMS error vs exact: fp32 path %.2e  int8 path %.2e\n",
+           rows, cols, n, acts_name[mode], sqrt(sef / ss), sqrt(se / ss));
+    free(w); free(x); free(xq); free(ys); free(yn); free(yp); free(yfs); free(yfn); free(yfp);
+}
+
+/* Q6_K weights: int8 and fp32 activation paths vs an exact double reference from the dequantized weights. */
+static void check_q6k(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / Q6K_WEIGHTS, n32 = cols / 32;
+    size_t ny = (size_t)n * rows;
+    q6k_block_t *w = malloc(sizeof(q6k_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols), *wd = malloc(sizeof(float) * (size_t)cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * n32);
+    float *y8s = malloc(sizeof(float) * ny), *y8n = malloc(sizeof(float) * ny), *y8p = malloc(sizeof(float) * ny);
+    float *yfs = malloc(sizeof(float) * ny), *yfn = malloc(sizeof(float) * ny);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < 128; i++) w[b].ql[i] = (uint8_t)rand();
+        for (int i = 0; i < 64; i++) w[b].qh[i] = (uint8_t)rand();
+        for (int i = 0; i < 16; i++) w[b].scales[i] = (int8_t)(rand() % 255 - 127);
+        w[b].scale = (__fp16)(1e-4f + (float)(rand() % 100) / 1e6f);
+    }
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    q6k8_matmul_scalar(w, rows, cols, xq, n, y8s);
+    q6k8_matmul_neon(w, rows, cols, xq, n, y8n, NULL);
+    q6k8_matmul_neon(w, rows, cols, xq, n, y8p, pool8);
+    q6kf_matmul_scalar(w, rows, cols, x, n, yfs);
+    q6kf_matmul_neon(w, rows, cols, x, n, yfn, pool8);
+
+    int out8 = 0, outf = 0;
+    double se8 = 0, sef = 0, ss = 0;
+    for (int r = 0; r < rows; r++) {
+        q6k_dequant_row(&w[(size_t)r * nb], cols, wd);
+        for (int t = 0; t < n; t++) {
+            double exact = 0, abs_wx = 0, quant = 0;
+            for (int k = 0; k < n32; k++) {
+                double abs_w = 0;
+                for (int j = 0; j < 32; j++) {
+                    double wv = wd[k * 32 + j], xv = x[(size_t)t * cols + k * 32 + j];
+                    exact += wv * xv;
+                    abs_wx += fabs(wv * xv);
+                    abs_w += fabs(wv);
+                }
+                quant += 0.5 * xq[(size_t)t * n32 + k].scale * abs_w;
+            }
+            /* Dequantized weights are themselves fp32-rounded products, hence the extra eps term. */
+            double fb = (double)cols * FLT_EPSILON * abs_wx * 2 + 1e-30;
+            double b8 = quant * (1 + 1e-5) + fb + 2.0 * cols * FLT_EPSILON * quant;
+            size_t i = (size_t)t * rows + r;
+            out8 += fabs(y8s[i] - exact) > b8 || fabs(y8n[i] - exact) > b8;
+            outf += fabs(yfs[i] - exact) > fb || fabs(yfn[i] - exact) > fb;
+            se8 += (y8n[i] - exact) * (y8n[i] - exact);
+            sef += (yfn[i] - exact) * (yfn[i] - exact);
+            ss += exact * exact;
+        }
+    }
+    EXPECT(out8 == 0, "q6k8 %dx%d n=%d %s: %d outputs outside budget", rows, cols, n, acts_name[mode], out8);
+    EXPECT(outf == 0, "q6kf %dx%d n=%d %s: %d outputs outside fp32 bound", rows, cols, n, acts_name[mode], outf);
+    EXPECT(memcmp(y8n, y8p, sizeof(float) * ny) == 0, "q6k8 %dx%d: pooled not bitwise equal", rows, cols);
+    printf("%5dx%-5d n=%d %-8s  Q6_K weights, rel RMS error vs exact: fp32 path %.2e  int8 path %.2e\n",
+           rows, cols, n, acts_name[mode], sqrt(sef / ss), sqrt(se8 / ss));
+    free(w); free(x); free(wd); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn);
+}
+
+int main(void) {
+    srand(99);
+    pool8 = q4_pool_create(8);
+#if defined(__ARM_FEATURE_DOTPROD)
+    printf("integer kernel: SDOT\n");
+#else
+    printf("integer kernel: widening multiply (no SDOT)\n");
+#endif
+    for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++) check_quantize((acts_t)m);
+    check_special_quantize();
+
+    const int shapes[][2] = {{1, 32}, {5, 96}, {33, 160}, {300, 3584}, {64, 18944}};
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+            check_matmul(shapes[s][0], shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+            check_q8_weights(shapes[s][0], shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
+
+    const int q6shapes[][2] = {{1, 256}, {7, 512}, {33, 1024}, {64, 3584}};
+    for (size_t s = 0; s < sizeof(q6shapes) / sizeof(q6shapes[0]); s++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+            check_q6k(q6shapes[s][0], q6shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
+
+    q4_pool_destroy(pool8);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

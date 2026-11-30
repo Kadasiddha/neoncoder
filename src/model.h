@@ -1,0 +1,56 @@
+#ifndef NEONCODER_MODEL_H
+#define NEONCODER_MODEL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gguf.h"
+
+/* A 2-D weight matrix in GGUF layout: rows of `cols` elements (ne[0] = cols, ne[1] = rows). */
+typedef struct {
+    uint32_t type; /* GGUF_TYPE_Q4_0 or GGUF_TYPE_Q8_0 */
+    const void *data;
+    int rows, cols;
+} nc_weight_t;
+
+typedef struct {
+    const float *attn_norm, *ffn_norm;
+    nc_weight_t wq, wk, wv, wo, w_gate, w_up, w_down;
+    const float *bq, *bk, *bv;
+} nc_layer_t;
+
+typedef struct {
+    int n_layer, d_model, d_ff, n_head, n_head_kv, head_dim, n_vocab, n_ctx_train;
+    float rope_base, norm_eps;
+    nc_weight_t tok_embd, output; /* output aliases tok_embd when the model ties them */
+    const float *output_norm;
+    nc_layer_t *layers;
+    gguf_t *gguf;
+} nc_model_t;
+
+/* Loads a qwen2-architecture GGUF; shapes and types are validated against the hyperparameters. */
+nc_model_t *nc_model_load(const char *path, char *err, size_t errlen);
+void nc_model_free(nc_model_t *m);
+
+typedef struct nc_ctx nc_ctx_t;
+
+/*
+ * Inference state: KV cache for n_ctx positions, scratch buffers, worker pool.
+ * precise = 1 keeps activations in fp32 for every matmul (slower, no int8 rounding).
+ */
+nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,
+                        size_t errlen);
+void nc_ctx_free(nc_ctx_t *c);
+
+/*
+ * Appends n tokens at the current position and runs the model. With
+ * all_logits, logits for every token are kept (n x n_vocab); otherwise only
+ * the last token's. Returns 0, or -1 if the context is full or a token id is
+ * out of range.
+ */
+int nc_eval(nc_ctx_t *c, const int32_t *tokens, int n, int all_logits);
+const float *nc_logits(const nc_ctx_t *c);
+int nc_pos(const nc_ctx_t *c);
+void nc_reset(nc_ctx_t *c);
+
+#endif

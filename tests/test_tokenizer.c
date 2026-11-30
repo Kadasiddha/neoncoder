@@ -1,0 +1,309 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../src/tokenizer.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define EXPECT(cond, ...)                 \
+    do {                                  \
+        checks++;                         \
+        if (!(cond)) {                    \
+            failures++;                   \
+            printf("FAIL: " __VA_ARGS__); \
+            printf("\n");                 \
+        }                                 \
+    } while (0)
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Encodes into a freshly sized buffer; *n receives the count. */
+static int32_t *encode(const tok_t *t, const char *s, size_t len, int special, size_t *n) {
+    *n = tok_encode(t, s, len, special, NULL, 0);
+    if (*n == SIZE_MAX) return NULL;
+    int32_t *ids = malloc(sizeof(int32_t) * (*n ? *n : 1));
+    size_t again = tok_encode(t, s, len, special, ids, *n);
+    if (again != *n) {
+        free(ids);
+        return NULL;
+    }
+    return ids;
+}
+
+/* Concatenated decode of ids; caller frees. */
+static char *decode_all(const tok_t *t, const int32_t *ids, size_t n, size_t *len) {
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += tok_decode(t, ids[i], NULL, 0);
+    char *buf = malloc(total ? total : 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) pos += tok_decode(t, ids[i], buf + pos, total - pos);
+    *len = total;
+    return buf;
+}
+
+static char *nfc_all(const char *s, size_t len, size_t *out_len) {
+    size_t n = tok_nfc(s, len, NULL, 0);
+    char *buf = malloc(n ? n : 1);
+    tok_nfc(s, len, buf, n);
+    *out_len = n;
+    return buf;
+}
+
+static void print_escaped(const char *s, size_t n) {
+    putchar('"');
+    for (size_t i = 0; i < n && i < 120; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') putchar(c);
+        else printf("\\x%02x", c);
+    }
+    printf(n > 120 ? "...\"" : "\"");
+}
+
+static void check_builtin(const tok_t *t) {
+    int32_t eos = tok_eos(t);
+    EXPECT(tok_special(t, "<|im_end|>") == eos && eos == 151645, "eos is <|im_end|> (%d)", eos);
+    EXPECT(tok_special(t, "<|endoftext|>") == 151643, "<|endoftext|> id");
+    EXPECT(tok_special(t, "<tool_call>") == 151657, "user-defined added token <tool_call>");
+    EXPECT(tok_special(t, "[PAD151665]") == -1 && !tok_is_special(t, 151665),
+           "unused [PAD] entries are not added tokens");
+    EXPECT(tok_is_special(t, 151644) && !tok_is_special(t, 100) && !tok_is_special(t, -1) &&
+               !tok_is_special(t, tok_n_vocab(t)),
+           "tok_is_special bounds");
+    size_t len;
+    EXPECT(tok_piece(t, -1, &len) == NULL && tok_piece(t, tok_n_vocab(t), &len) == NULL,
+           "invalid ids have no piece");
+    EXPECT(tok_encode(t, "", 0, 1, NULL, 0) == 0, "empty input gives no tokens");
+
+    const char *chat = "<|im_start|>user\nhi<|im_end|>";
+    size_t n;
+    int32_t *ids = encode(t, chat, strlen(chat), 1, &n);
+    EXPECT(ids && n >= 3 && ids[0] == 151644 && ids[n - 1] == 151645, "chat specials parsed");
+    free(ids);
+    ids = encode(t, chat, strlen(chat), 0, &n);
+    int any_special = 0;
+    for (size_t i = 0; ids && i < n; i++) any_special |= tok_is_special(t, ids[i]);
+    size_t dl;
+    char *back = ids ? decode_all(t, ids, n, &dl) : NULL;
+    EXPECT(ids && !any_special && back && dl == strlen(chat) && !memcmp(back, chat, dl),
+           "parse_special=0 treats added tokens as text and round-trips");
+    free(back);
+    free(ids);
+
+    /* A short output buffer gets a prefix of the full result and the full count back. */
+    const char *s = "int main(void) { return 0; }";
+    int32_t full[64], part[3];
+    size_t nf = tok_encode(t, s, strlen(s), 1, full, 64);
+    size_t np = tok_encode(t, s, strlen(s), 1, part, 3);
+    EXPECT(nf == np && nf > 3 && !memcmp(full, part, sizeof(part)), "truncated output buffer");
+    char small[2];
+    size_t pl = tok_decode(t, full[1], small, sizeof(small));
+    EXPECT(pl == tok_decode(t, full[1], NULL, 0), "tok_decode reports full length past cap");
+}
+
+typedef struct {
+    int total, ids_ok, round_ok, nfc_total, nfc_ok, ref_total;
+} stats_t;
+
+static const char *category[] = {"code", "whitespace", "numbers", "contractions", "cjk", "emoji",
+                                  "combining", "rtl", "chat", "random_unicode", "random_bytes"};
+#define NCAT 11
+
+static uint32_t rd32(const unsigned char **p) {
+    uint32_t v;
+    memcpy(&v, *p, 4);
+    *p += 4;
+    return v;
+}
+
+static void check_corpus(const tok_t *t, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("no corpus at %s (run tools/tokenizer_reference.py); skipping HF comparison\n", path);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *buf = malloc((size_t)sz);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) sz = 0;
+    fclose(f);
+
+    stats_t st[NCAT] = {{0}};
+    int shown = 0;
+    const unsigned char *p = buf, *end = buf + sz;
+    while (p < end) {
+        uint32_t cat = rd32(&p), len = rd32(&p);
+        const char *text = (const char *)p;
+        p += len;
+        uint32_t nref = rd32(&p);
+        int32_t *refc = NULL;
+        if (nref != 0xFFFFFFFFu) {
+            refc = malloc(sizeof(int32_t) * (nref ? nref : 1));
+            memcpy(refc, p, sizeof(int32_t) * nref);
+            p += 4 * (size_t)nref;
+        }
+        uint32_t nnfc = rd32(&p);
+        const char *exp_nfc = (const char *)p;
+        if (nnfc != 0xFFFFFFFFu) p += nnfc;
+        stats_t *s = &st[cat < NCAT ? cat : 0];
+        s->total++;
+
+        size_t n, dl, ol;
+        int32_t *ids = encode(t, text, len, 1, &n);
+        char *back = ids ? decode_all(t, ids, n, &dl) : NULL;
+        char *ours_nfc = nfc_all(text, len, &ol);
+        /* Expected round trip: the NFC form of each non-special run, which is the text itself when already NFC. */
+        int is_chat = cat == 8;
+        int round = back && (is_chat ? dl == len && !memcmp(back, text, len)
+                                     : dl == ol && !memcmp(back, ours_nfc, ol));
+        s->round_ok += round;
+        if (nnfc != 0xFFFFFFFFu) {
+            s->nfc_total++;
+            s->nfc_ok += ol == nnfc && !memcmp(ours_nfc, exp_nfc, nnfc);
+        }
+        if (refc) {
+            s->ref_total++;
+            int same = ids && n == nref && !memcmp(ids, refc, sizeof(int32_t) * n);
+            s->ids_ok += same;
+            if (!same && shown < 15) {
+                shown++;
+                printf("MISMATCH [%s] ", category[cat]);
+                print_escaped(text, len);
+                printf("\n  ours:");
+                for (size_t i = 0; ids && i < n && i < 24; i++) printf(" %d", ids[i]);
+                printf("\n  hf:  ");
+                for (size_t i = 0; i < nref && i < 24; i++) printf(" %d", refc[i]);
+                printf("\n");
+            }
+        }
+        free(refc);
+        free(ids);
+        free(back);
+        free(ours_nfc);
+    }
+    free(buf);
+
+    printf("%-15s %6s %16s %14s %14s\n", "category", "cases", "ids == HF", "round-trip", "NFC == Python");
+    for (int c = 0; c < NCAT; c++) {
+        stats_t *s = &st[c];
+        if (!s->total) continue;
+        char ids_col[32], nfc_col[32];
+        if (s->ref_total) snprintf(ids_col, sizeof ids_col, "%d/%d", s->ids_ok, s->ref_total);
+        else snprintf(ids_col, sizeof ids_col, "n/a");
+        if (s->nfc_total) snprintf(nfc_col, sizeof nfc_col, "%d/%d", s->nfc_ok, s->nfc_total);
+        else snprintf(nfc_col, sizeof nfc_col, "n/a");
+        printf("%-15s %6d %16s %8d/%-5d %14s\n", category[c], s->total, ids_col, s->round_ok, s->total,
+               nfc_col);
+        EXPECT(s->ids_ok == s->ref_total, "%s: %d of %d differ from HF", category[c],
+               s->ref_total - s->ids_ok, s->ref_total);
+        EXPECT(s->round_ok == s->total, "%s: %d round-trip failures", category[c], s->total - s->round_ok);
+        EXPECT(s->nfc_ok == s->nfc_total, "%s: %d NFC differences", category[c], s->nfc_total - s->nfc_ok);
+    }
+}
+
+/* Random bytes and damaged UTF-8: must not crash, and must decode back to the NFC of the input. */
+static void check_fuzz(const tok_t *t, int rounds) {
+    srand(77);
+    static const char *seeds[] = {"é\xcc\x81 ﬁ 한국 \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9 'll\r\n\t",
+                                  "<|im_start|>x<|im_end|>", "\xed\xa0\x80\xf4\x90\x80\x80\xc0\xaf\xe0\x80\x80"};
+    int bad = 0;
+    for (int r = 0; r < rounds; r++) {
+        size_t len = (size_t)(rand() % 300);
+        char *s = malloc(len ? len : 1);
+        for (size_t i = 0; i < len; i++) s[i] = (char)(rand() % 256);
+        if (r % 3 == 0 && len) {
+            const char *seed = seeds[rand() % 3];
+            size_t sl = strlen(seed);
+            for (size_t i = 0; i < len; i++) if (rand() % 4) s[i] = seed[i % sl];
+        }
+        for (int special = 0; special < 2; special++) {
+            size_t n, dl, ol;
+            int32_t *ids = encode(t, s, len, special, &n);
+            char *back = ids ? decode_all(t, ids, n, &dl) : NULL;
+            char *nfc = nfc_all(s, len, &ol);
+            /* With specials parsed, NFC applies between them; only check exact equality without. */
+            if (!special) bad += !back || dl != ol || memcmp(back, nfc, ol);
+            else bad += !ids;
+            free(ids);
+            free(back);
+            free(nfc);
+        }
+        free(s);
+    }
+    EXPECT(bad == 0, "fuzz: %d of %d inputs failed to round-trip", bad, rounds);
+    printf("fuzz: %d random/damaged inputs, both modes, %d failures\n", rounds, bad);
+}
+
+static void check_speed(const tok_t *t) {
+    FILE *f = fopen("src/tokenizer.c", "rb");
+    if (!f) return;
+    char *src = malloc(1 << 20);
+    size_t n = fread(src, 1, 1 << 20, f);
+    fclose(f);
+    size_t reps = (8u << 20) / (n ? n : 1);
+    char *big = malloc(n * reps);
+    for (size_t i = 0; i < reps; i++) memcpy(big + i * n, src, n);
+    double t0 = now_sec();
+    size_t count = tok_encode(t, big, n * reps, 1, NULL, 0);
+    double dt = now_sec() - t0;
+    printf("encode: %.1f MB of C source in %.3f s = %.1f MB/s (%.2f bytes/token)\n",
+           (double)(n * reps) / 1e6, dt, (double)(n * reps) / 1e6 / dt, (double)(n * reps) / (double)count);
+    free(src);
+    free(big);
+
+    /* Adversarial 1 MB inputs: single huge pre-tokens and long combining-mark runs must stay fast. */
+    static const char *units[] = {"!", "a", " ", "\n", "\xcc\x81\xcc\x96", "\xe4\xbd\xa0", "\xff", "'s"};
+    static const char *names[] = {"'!' x 1M", "'a' x 1M", "spaces", "newlines", "alternating marks", "CJK",
+                                  "invalid bytes", "contractions"};
+    for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
+        size_t ul = strlen(units[u]), total = 1u << 20;
+        char *s = malloc(total + 1);
+        s[0] = 'e';
+        for (size_t i = 1; i + ul <= total; i += ul) memcpy(s + i, units[u], ul);
+        size_t len = total - (total - 1) % ul;
+        double t1 = now_sec();
+        size_t c = tok_encode(t, s, len, 1, NULL, 0);
+        double d = now_sec() - t1;
+        printf("  %-18s %8zu tokens in %.3f s\n", names[u], c, d);
+        EXPECT(c != SIZE_MAX && d < 2.0, "adversarial input '%s' took %.2f s", names[u], d);
+        free(s);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *model = argc > 1 ? argv[1] : "models/qwen2.5-coder-0.5b-q4_0/model.gguf";
+    const char *corpus = argc > 2 ? argv[2] : "tests/data/tokenizer_corpus.bin";
+    int rounds = argc > 3 ? atoi(argv[3]) : 3000;
+    char err[512];
+    gguf_t *g = gguf_open(model, err, sizeof(err));
+    if (!g) {
+        printf("cannot open %s: %s\n", model, err);
+        return 1;
+    }
+    double t0 = now_sec();
+    tok_t *t = tok_load(g, err, sizeof(err));
+    double load = now_sec() - t0;
+    gguf_close(g);
+    if (!t) {
+        printf("tok_load: %s\n", err);
+        return 1;
+    }
+    printf("loaded %d tokens in %.1f ms\n", tok_n_vocab(t), load * 1e3);
+
+    check_builtin(t);
+    check_corpus(t, corpus);
+    check_fuzz(t, rounds);
+    if (rounds) check_speed(t);
+    tok_free(t);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

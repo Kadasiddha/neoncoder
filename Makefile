@@ -1,14 +1,50 @@
 CC ?= clang
-CFLAGS ?= -O3 -Wall -Wextra -std=c11
-SRC = src/kernels/q4_dot_scalar.c src/kernels/q4_dot_neon.c bench/bench_matmul.c
+# Build for the host CPU so SDOT is used where available. Override when the
+# compiler can't detect the CPU, e.g. ARCH=-march=armv8.2-a+dotprod.
+ARCH ?= -mcpu=native
+CFLAGS ?= -O3 -Wall -Wextra -std=c11 $(ARCH)
+LDFLAGS += -lpthread -lm
+KERNELS = src/kernels/q4_dot_scalar.c src/kernels/q4_dot_neon.c src/kernels/q4_matmul.c src/kernels/q4q8.c src/kernels/q8q8.c src/kernels/q6k.c src/kernels/rowmm.c src/pool.c src/gguf.c src/model.c src/tokenizer.c
+HEADERS = src/kernels/q4_dot.h src/kernels/q4_matmul.h src/kernels/q4q8.h src/kernels/q8q8.h src/kernels/q6k.h src/kernels/rowmm.h src/pool.h src/gguf.h src/model.h src/tokenizer.h src/unicode_tables.h
+BINS = neoncoder bench_matmul bench_q4_matmul test_matmul test_q4q8 test_gguf test_tokenizer gguf_inspect
 
-bench_matmul: $(SRC) src/kernels/q4_dot.h
-	$(CC) $(CFLAGS) -o $@ $(SRC)
+all: $(BINS)
 
-run: bench_matmul
+bench_matmul: $(KERNELS) $(HEADERS) bench/bench_matmul.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) bench/bench_matmul.c $(LDFLAGS)
+
+bench_q4_matmul: $(KERNELS) $(HEADERS) bench/bench_q4_matmul.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) bench/bench_q4_matmul.c $(LDFLAGS)
+
+test_matmul: $(KERNELS) $(HEADERS) tests/test_matmul.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_matmul.c $(LDFLAGS)
+
+test_q4q8: $(KERNELS) $(HEADERS) tests/test_q4q8.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_q4q8.c $(LDFLAGS)
+
+test_gguf: $(KERNELS) $(HEADERS) tests/test_gguf.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_gguf.c $(LDFLAGS)
+
+test_tokenizer: $(KERNELS) $(HEADERS) tests/test_tokenizer.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_tokenizer.c $(LDFLAGS)
+
+neoncoder: $(KERNELS) $(HEADERS) src/main.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/main.c $(LDFLAGS)
+
+gguf_inspect: $(KERNELS) $(HEADERS) tools/gguf_inspect.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) tools/gguf_inspect.c $(LDFLAGS)
+
+test: test_matmul test_q4q8 test_gguf test_tokenizer
+	./test_matmul
+	./test_q4q8
+	./test_gguf
+	./test_tokenizer
+
+run: bench_matmul bench_q4_matmul
 	./bench_matmul
+	./bench_q4_matmul
 
 clean:
-	rm -f bench_matmul
+	rm -f $(BINS)
 
-.PHONY: run clean
+.PHONY: all test run clean
