@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MODEL_CACHE_KEY: qwen2.5-coder-0.5b-q4_0-9739055e
+
+jobs:
+  linux:
+    name: Linux ARM64 / ${{ matrix.cc }} / ${{ matrix.arch }}
+    # Free GitHub-hosted ARM64 runners; available to public repositories only.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        # native: whatever the compiler detects; dotprod: force the SDOT path; cortex-a72: no SDOT (Raspberry Pi 4).
+        arch: ["-mcpu=native", "-march=armv8.2-a+dotprod", "-mcpu=cortex-a72"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: models/qwen2.5-coder-0.5b-q4_0/model.gguf
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: Fetch test model
+        run: .github/scripts/fetch-model.sh
+      - name: Toolchain
+        run: |
+          ${{ matrix.cc }} --version | sed -n 1p
+          lscpu | sed -n 's/^Model name:[[:space:]]*//p;s/^Flags:[[:space:]]*/flags: /p'
+      - name: Build (warnings are errors)
+        run: make CC=${{ matrix.cc }} CFLAGS="-O3 -Wall -Wextra -Werror -std=c11 ${{ matrix.arch }}" all
+      - name: Test
+        run: |
+          make CC=${{ matrix.cc }} CFLAGS="-O3 -Wall -Wextra -Werror -std=c11 ${{ matrix.arch }}" test
+          ./test_q4q8 | sed -n 1p
+
+  macos:
+    name: macOS Apple Silicon
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: models/qwen2.5-coder-0.5b-q4_0/model.gguf
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: Fetch test model
+        run: .github/scripts/fetch-model.sh
+      - name: Build (warnings are errors)
+        run: make CFLAGS="-O3 -Wall -Wextra -Werror -std=c11 -mcpu=native" all
+      - name: Test
+        run: make CFLAGS="-O3 -Wall -Wextra -Werror -std=c11 -mcpu=native" test
+
+  sanitizers:
+    name: Sanitizers (Linux ARM64, clang)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: models/qwen2.5-coder-0.5b-q4_0/model.gguf
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: Fetch test model
+        run: .github/scripts/fetch-model.sh
+      # TSan's shadow memory needs lower ASLR entropy than Ubuntu 24.04 kernels default to.
+      - name: Lower mmap randomization for TSan
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: ASan + UBSan (all tests), TSan (pool, kernels, forward pass)
+        run: CC=clang .github/scripts/sanitizers.sh
+
+  model:
+    name: Model checks (0.5B, tokenizer vs Hugging Face, references)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: models/qwen2.5-coder-0.5b-q4_0/model.gguf
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: Fetch test model and tokenizer.json
+        run: .github/scripts/fetch-model.sh --tokenizer
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python references
+        run: python -m pip install --quiet tokenizers gguf numpy
+      - name: Build
+        run: make all
+      - name: Tokenizer vs Hugging Face tokenizers
+        run: |
+          mkdir -p tests/data
+          python tools/tokenizer_reference.py models/qwen2.5-coder-0.5b-q4_0/tokenizer.json tests/data/tokenizer_corpus.bin
+          ./test_tokenizer
+      - name: Loader, kernels and forward pass vs independent references
+        run: PYTHON=python tools/verify/run.sh models/qwen2.5-coder-0.5b-q4_0/model.gguf
+      - name: Generation smoke test
+        run: |
+          ./neoncoder -m models/qwen2.5-coder-0.5b-q4_0/model.gguf -p "def fibonacci(n):" -n 32 | tee out.txt
+          grep -q "return" out.txt
+      - name: HTTP server end-to-end (neoncoder serve)
+        run: python tools/serve_smoke.py ./neoncoder models/qwen2.5-coder-0.5b-q4_0/model.gguf
+
+  bench:
+    name: Bench / ${{ matrix.os }}
+    needs: [linux, macos]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: models/qwen2.5-coder-0.5b-q4_0/model.gguf
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: Fetch test model
+        run: .github/scripts/fetch-model.sh
+      - name: Build
+        run: make bench_model bench_q4_matmul
+      - name: Benchmark (shared runner, noisy)
+        run: .github/scripts/bench-summary.sh

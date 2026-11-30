@@ -167,8 +167,8 @@ static int parse_string(parser_t *ps, const char **out, size_t *out_len) {
         case 'r': o[n++] = '\r'; break;
         case 't': o[n++] = '\t'; break;
         case 'u': {
-            uint32_t v, lo;
-            hex4(q, &v);
+            uint32_t v = 0xFFFD, lo = 0;
+            if (!hex4(q, &v)) v = 0xFFFD;
             q += 4;
             if (v >= 0xD800 && v <= 0xDBFF && stop - q >= 6 && q[0] == '\\' && q[1] == 'u' &&
                 hex4(q + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {

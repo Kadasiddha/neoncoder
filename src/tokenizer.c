@@ -784,6 +784,6 @@ size_t tok_decode(const tok_t *t, int32_t id, char *buf, size_t cap) {
     size_t n;
     const char *p = tok_piece(t, id, &n);
     if (!p) return 0;
-    memcpy(buf, p, n < cap ? n : cap);
+    if (cap) memcpy(buf, p, n < cap ? n : cap);
     return n;
 }
