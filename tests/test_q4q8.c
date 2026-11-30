@@ -294,6 +294,81 @@ static void check_q6k(int rows, int cols, int n, acts_t mode) {
     free(w); free(x); free(wd); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn);
 }
 
+/*
+ * Multi-token (tiled) kernels: every batched output must be bitwise equal to the
+ * single-token result for that token, pooled or not; Q4_0 is also checked against
+ * the exact reference. Covers token counts below, at and above the tile width,
+ * odd row counts and block counts that leave a partial last group.
+ */
+static void check_batched(int rows, int cols, int n, q4_pool_t *pool) {
+    int nb = cols / Q4_BLOCK_WEIGHTS;
+    size_t ny = (size_t)n * rows;
+    q4_block_t *w4 = malloc(sizeof(q4_block_t) * (size_t)rows * nb);
+    q8_0_block_t *w8 = malloc(sizeof(q8_0_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    float *yb = malloc(sizeof(float) * ny), *ys = malloc(sizeof(float) * ny);
+    double *exact = malloc(sizeof(double) * ny), *bound = malloc(sizeof(double) * ny);
+    fill(w4, (size_t)rows * nb, x, (size_t)n * cols, ACTS_OUTLIERS);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < 32; i++) w8[b].qs[i] = (int8_t)(rand() % 255 - 127);
+        w8[b].scale = (__fp16)(1e-4f + (float)(rand() % 100) / 1e5f);
+    }
+    q8_quantize_neon(x, n, cols, xq);
+
+    q4q8_matmul_neon(w4, rows, cols, xq, n, yb, pool);
+    for (int t = 0; t < n; t++) q4q8_matmul_neon(w4, rows, cols, xq + (size_t)t * nb, 1, ys + (size_t)t * rows, NULL);
+    EXPECT(memcmp(yb, ys, sizeof(float) * ny) == 0, "q4q8 batched %dx%d n=%d pool %d: differs from single-token",
+           rows, cols, n, q4_pool_size(pool));
+    reference(w4, rows, cols, x, xq, n, exact, bound);
+    int out = 0;
+    for (size_t i = 0; i < ny; i++) out += fabs(yb[i] - exact[i]) > bound[i];
+    EXPECT(out == 0, "q4q8 batched %dx%d n=%d: %d outputs outside budget", rows, cols, n, out);
+
+    q8q8_matmul_neon(w8, rows, cols, xq, n, yb, pool);
+    for (int t = 0; t < n; t++) q8q8_matmul_neon(w8, rows, cols, xq + (size_t)t * nb, 1, ys + (size_t)t * rows, NULL);
+    EXPECT(memcmp(yb, ys, sizeof(float) * ny) == 0, "q8q8 batched %dx%d n=%d pool %d: differs from single-token",
+           rows, cols, n, q4_pool_size(pool));
+
+    if (cols % Q6K_WEIGHTS == 0) {
+        q6k_block_t *w6 = malloc(sizeof(q6k_block_t) * (size_t)rows * (cols / Q6K_WEIGHTS));
+        for (size_t b = 0; b < (size_t)rows * (cols / Q6K_WEIGHTS); b++) {
+            for (int i = 0; i < 128; i++) w6[b].ql[i] = (uint8_t)rand();
+            for (int i = 0; i < 64; i++) w6[b].qh[i] = (uint8_t)rand();
+            for (int i = 0; i < 16; i++) w6[b].scales[i] = (int8_t)(rand() % 255 - 127);
+            w6[b].scale = (__fp16)(1e-4f + (float)(rand() % 100) / 1e6f);
+        }
+        q6k8_matmul_neon(w6, rows, cols, xq, n, yb, pool);
+        for (int t = 0; t < n; t++) q6k8_matmul_neon(w6, rows, cols, xq + (size_t)t * nb, 1, ys + (size_t)t * rows, NULL);
+        EXPECT(memcmp(yb, ys, sizeof(float) * ny) == 0, "q6k8 batched %dx%d n=%d pool %d: differs from single-token",
+               rows, cols, n, q4_pool_size(pool));
+        float *wd = malloc(sizeof(float) * (size_t)cols);
+        int out6 = 0;
+        for (int r = 0; r < rows; r++) {
+            q6k_dequant_row(&w6[(size_t)r * (cols / Q6K_WEIGHTS)], cols, wd);
+            for (int t = 0; t < n; t++) {
+                double ex = 0, abs_wx = 0, quant = 0;
+                for (int k = 0; k < nb; k++) {
+                    double abs_w = 0;
+                    for (int j = 0; j < 32; j++) {
+                        double wv = wd[k * 32 + j], xv = x[(size_t)t * cols + k * 32 + j];
+                        ex += wv * xv;
+                        abs_wx += fabs(wv * xv);
+                        abs_w += fabs(wv);
+                    }
+                    quant += 0.5 * xq[(size_t)t * nb + k].scale * abs_w;
+                }
+                double b8 = quant * (1 + 1e-5) + 2.0 * cols * FLT_EPSILON * (2 * abs_wx + quant) + 1e-30;
+                out6 += fabs(yb[(size_t)t * rows + r] - ex) > b8;
+            }
+        }
+        EXPECT(out6 == 0, "q6k8 batched %dx%d n=%d: %d outputs outside budget", rows, cols, n, out6);
+        free(wd);
+        free(w6);
+    }
+    free(w4); free(w8); free(x); free(xq); free(yb); free(ys); free(exact); free(bound);
+}
+
 int main(void) {
     srand(99);
     pool8 = q4_pool_create(8);
@@ -317,6 +392,20 @@ int main(void) {
     for (size_t s = 0; s < sizeof(q6shapes) / sizeof(q6shapes[0]); s++)
         for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
             check_q6k(q6shapes[s][0], q6shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
+
+    /* cols: 32 (1 block), 96 (3), 160 (5: one group + tail), 256 (8, Q6_K), 1280 (40, Q6_K x5) */
+    const int bshapes[][2] = {{1, 32}, {3, 96}, {7, 160}, {17, 256}, {33, 1280}, {130, 896}};
+    const int bns[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 67, 130};
+    q4_pool_t *pool3 = q4_pool_create(3);
+    int nbatched = 0;
+    for (size_t s = 0; s < sizeof(bshapes) / sizeof(bshapes[0]); s++)
+        for (size_t k = 0; k < sizeof(bns) / sizeof(bns[0]); k++) {
+            q4_pool_t *p = k % 3 == 0 ? NULL : k % 3 == 1 ? pool3 : pool8;
+            check_batched(bshapes[s][0], bshapes[s][1], bns[k], p);
+            nbatched++;
+        }
+    printf("batched kernels: %d shape/token-count combinations checked against single-token and exact\n", nbatched);
+    q4_pool_destroy(pool3);
 
     q4_pool_destroy(pool8);
     printf("%d checks, %d failed\n", checks, failures);

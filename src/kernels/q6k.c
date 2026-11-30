@@ -177,8 +177,46 @@ static float row_dot_q8(const void *wrow, const void *x, int nblocks32) {
     return vaddvq_f32(acc);
 }
 
+/* 1 row x 4 tokens: the super-block is unpacked once; per-output order matches row_dot_q8. */
+static void tile_q8(const void *wrow, const void *x, size_t x_row_bytes, int nblocks32, float *y,
+                    size_t y_stride) {
+    const q6k_block_t *row = wrow;
+    const q8_block_t *xa[4];
+    for (int t = 0; t < 4; t++) xa[t] = (const q8_block_t *)((const char *)x + (size_t)t * x_row_bytes);
+    int nb = nblocks32 / 8;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
+    const int8x16_t off = vdupq_n_s8(32);
+    float32x4_t acc[4];
+    for (int t = 0; t < 4; t++) acc[t] = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        const q6k_block_t *blk = &row[b];
+        float d = (float)blk->scale;
+        for (int half = 0; half < 2; half++) {
+            const uint8_t *ql = blk->ql + 64 * half, *qh = blk->qh + 32 * half;
+            const int8_t *sc = blk->scales + 8 * half;
+            int8x16_t q[4][2];
+            for (int c = 0; c < 2; c++) {
+                uint8x16_t l0 = vld1q_u8(ql + 16 * c), l1 = vld1q_u8(ql + 32 + 16 * c), h = vld1q_u8(qh + 16 * c);
+                q[0][c] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(h, m2), 4))), off);
+                q[1][c] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), m2), 4))), off);
+                q[2][c] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), m2), 4))), off);
+                q[3][c] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4))), off);
+            }
+            for (int k = 0; k < 4; k++) {
+                for (int t = 0; t < 4; t++) {
+                    const q8_block_t *a = xa[t] + b * 8 + half * 4 + k;
+                    int32x4_t s = vmulq_n_s32(sdot16(q[k][0], vld1q_s8(a->qs)), sc[2 * k]);
+                    s = vmlaq_n_s32(s, sdot16(q[k][1], vld1q_s8(a->qs + 16)), sc[2 * k + 1]);
+                    acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(s), d * a->scale);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < 4; t++) y[(size_t)t * y_stride] = vaddvq_f32(acc[t]);
+}
+
 void q6k8_matmul_neon(const q6k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
                       float *y, q4_pool_t *pool) {
-    rowmm_run(w, sizeof(q6k_block_t) * (size_t)(cols / Q6K_WEIGHTS), rows, cols, xq,
-              sizeof(q8_block_t) * (size_t)(cols / 32), n, y, pool, row_dot_q8);
+    rowmm_run_tiled(w, sizeof(q6k_block_t) * (size_t)(cols / Q6K_WEIGHTS), rows, cols, xq,
+                    sizeof(q8_block_t) * (size_t)(cols / 32), n, y, pool, row_dot_q8, tile_q8, 4);
 }

@@ -10,6 +10,8 @@
 
 #include "../src/kernels/q4_matmul.h"
 #include "../src/kernels/q4q8.h"
+#include "../src/kernels/q8q8.h"
+#include <string.h>
 
 static double now_sec(void) {
     struct timespec ts;
@@ -44,7 +46,48 @@ static double run_q8(const q4_block_t *w, int rows, const float *x, q8_block_t *
     return (now_sec() - t0) / iters;
 }
 
-int main(void) {
+/* Multi-token sweep at 7B shapes, int8 path: `bench_q4_matmul sweep [threads=4]`. */
+static int sweep(int threads) {
+    const int ns[] = {1, 4, 16, 64}, shapes[][2] = {{18944, 3584}, {3584, 18944}, {512, 3584}};
+    q4_pool_t *pool = q4_pool_create(threads);
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        int rows = shapes[s][0], cols = shapes[s][1], nb = cols / 32;
+        q4_block_t *w4 = malloc(sizeof(q4_block_t) * (size_t)rows * nb);
+        q8_0_block_t *w8 = malloc(sizeof(q8_0_block_t) * (size_t)rows * nb);
+        float *x = malloc(sizeof(float) * 64 * (size_t)cols), *y = malloc(sizeof(float) * 64 * (size_t)rows);
+        q8_block_t *xq = malloc(sizeof(q8_block_t) * 64 * (size_t)nb);
+        for (size_t b = 0; b < (size_t)rows * nb; b++) {
+            for (int i = 0; i < 16; i++) w4[b].qs[i] = (uint8_t)rand();
+            for (int i = 0; i < 32; i++) w8[b].qs[i] = (int8_t)rand();
+            w4[b].scale = w8[b].scale = 0.01f;
+        }
+        for (int i = 0; i < 64 * cols; i++) x[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        q8_quantize_neon(x, 64, cols, xq);
+        for (size_t k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
+            int n = ns[k], iters = (n == 1 ? 50 : n == 4 ? 20 : 5) / (threads < 4 ? 4 / threads : 1);
+            if (iters < 1) iters = 1;
+            double best4 = 1e9, best8 = 1e9;
+            for (int rep = 0; rep < 3; rep++) {
+                double t0 = now_sec();
+                for (int i = 0; i < iters; i++) q4q8_matmul_neon(w4, rows, cols, xq, n, y, pool);
+                double t1 = now_sec();
+                for (int i = 0; i < iters; i++) q8q8_matmul_neon(w8, rows, cols, xq, n, y, pool);
+                double t2 = now_sec();
+                if ((t1 - t0) / iters < best4) best4 = (t1 - t0) / iters;
+                if ((t2 - t1) / iters < best8) best8 = (t2 - t1) / iters;
+            }
+            double ops = 2.0 * rows * cols * n;
+            printf("%5dx%-5d n=%-2d  Q4_0 %9.1f us %6.0f GFLOP/s   Q8_0 %9.1f us %6.0f GFLOP/s\n", rows,
+                   cols, n, best4 * 1e6, ops / best4 / 1e9, best8 * 1e6, ops / best8 / 1e9);
+        }
+        free(w4); free(w8); free(x); free(y); free(xq);
+    }
+    q4_pool_destroy(pool);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "sweep")) return sweep(argc > 2 ? atoi(argv[2]) : 4);
     srand(7);
     int nblocks = COLS / Q4_BLOCK_WEIGHTS;
     size_t wblocks = (size_t)ROWS * nblocks;

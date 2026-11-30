@@ -1,19 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
-#define _DARWIN_C_SOURCE
-#define _DEFAULT_SOURCE
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
 
 #include "model.h"
+#include "sample.h"
+#include "server.h"
 #include "tokenizer.h"
+
+#define NEONCODER_VERSION "0.9.0"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -21,9 +18,27 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static void print_version(void) {
+#if defined(__clang__)
+    const char *cc = "clang " __clang_version__;
+#elif defined(__GNUC__)
+    const char *cc = "gcc " __VERSION__;
+#else
+    const char *cc = "unknown compiler";
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+    const char *sdot = "on";
+#else
+    const char *sdot = "off (widening-multiply fallback)";
+#endif
+    printf("neoncoder %s\nbuilt with %s, SDOT %s\n", NEONCODER_VERSION, cc, sdot);
+}
+
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf -p prompt [options]\n"
+            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise]\n"
+            "       %s --version\n"
             "  -m PATH      GGUF model (qwen2 architecture)\n"
             "  -p TEXT      prompt (use -f to read it from a file)\n"
             "  -f PATH      read the prompt from a file\n"
@@ -38,18 +53,7 @@ static void usage(const char *argv0) {
             "  --seed N     RNG seed (default 42)\n"
             "  --precise    fp32 activations in every matmul (slower, more exact)\n"
             "  --ids        print generated token ids instead of text\n",
-            argv0);
-}
-
-static int default_threads(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-#ifdef __APPLE__
-    /* Efficiency cores slow memory-bound matvec down; use performance cores when known. */
-    int perf = 0;
-    size_t sz = sizeof(perf);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf, &sz, NULL, 0) == 0 && perf > 0) n = perf;
-#endif
-    return n > 0 ? (int)n : 4;
+            argv0, argv0, argv0);
 }
 
 static char *read_file(const char *path, size_t *len) {
@@ -71,71 +75,13 @@ static char *read_file(const char *path, size_t *len) {
     return buf;
 }
 
-static uint64_t rng_state;
-
-static double rng_uniform(void) {
-    rng_state ^= rng_state >> 12;
-    rng_state ^= rng_state << 25;
-    rng_state ^= rng_state >> 27;
-    return (double)((rng_state * 0x2545F4914F6CDD1Dull) >> 11) / 9007199254740992.0;
-}
-
-typedef struct {
-    float p;
-    int32_t id;
-} cand_t;
-
-static int cand_desc(const void *a, const void *b) {
-    float x = ((const cand_t *)a)->p, y = ((const cand_t *)b)->p;
-    return (x < y) - (x > y);
-}
-
-static int32_t sample(const float *logits, int n_vocab, float temp, int top_k, float top_p,
-                      cand_t *cand) {
-    int32_t best = 0;
-    for (int i = 1; i < n_vocab; i++)
-        if (logits[i] > logits[best]) best = i;
-    if (temp <= 0.0f) return best;
-
-    /* Keep the top_k logits (partial selection is enough), then softmax and nucleus-cut. */
-    int k = top_k > 0 && top_k < n_vocab ? top_k : n_vocab;
-    int n = 0;
-    for (int i = 0; i < n_vocab; i++) {
-        if (n < k) {
-            cand[n++] = (cand_t){logits[i], i};
-            if (n == k) qsort(cand, (size_t)n, sizeof(cand_t), cand_desc);
-        } else if (logits[i] > cand[k - 1].p) {
-            int j = k - 1;
-            while (j > 0 && cand[j - 1].p < logits[i]) {
-                cand[j] = cand[j - 1];
-                j--;
-            }
-            cand[j] = (cand_t){logits[i], i};
-        }
-    }
-    if (n < k) qsort(cand, (size_t)n, sizeof(cand_t), cand_desc);
-    double sum = 0.0, mx = cand[0].p;
-    for (int i = 0; i < n; i++) sum += (cand[i].p = (float)exp((cand[i].p - mx) / temp));
-    double cum = 0.0;
-    int keep = n;
-    for (int i = 0; i < n; i++) {
-        cum += cand[i].p / sum;
-        if (cum >= top_p) {
-            keep = i + 1;
-            break;
-        }
-    }
-    double total = 0.0;
-    for (int i = 0; i < keep; i++) total += cand[i].p;
-    double r = rng_uniform() * total;
-    for (int i = 0; i < keep; i++) {
-        r -= cand[i].p;
-        if (r <= 0.0) return cand[i].id;
-    }
-    return cand[keep - 1].id;
-}
-
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "serve")) return serve_main(argc - 1, argv + 1);
+    if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
+        print_version();
+        return 0;
+    }
+
     const char *model_path = NULL, *prompt = NULL, *prompt_file = NULL;
     const char *system_msg = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
     int n_predict = 256, n_threads = 0, n_ctx = 4096, chat = 0, precise = 0, print_ids = 0;
@@ -169,8 +115,7 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 2;
     }
-    if (n_threads <= 0) n_threads = default_threads();
-    rng_state = seed ? seed : 0x9E3779B97F4A7C15ull;
+    if (n_threads <= 0) n_threads = nc_default_threads();
 
     size_t prompt_len = 0;
     char *prompt_buf = NULL;
@@ -199,20 +144,23 @@ int main(int argc, char **argv) {
         return 1;
     }
     nc_ctx_t *ctx = nc_ctx_create(m, n_ctx, n_threads, precise, err, sizeof(err));
-    if (!ctx) {
-        fprintf(stderr, "error: %s\n", err);
+    nc_sampler_t *sampler = nc_sampler_create(m->n_vocab);
+    if (!ctx || !sampler) {
+        fprintf(stderr, "error: %s\n", ctx ? "out of memory" : err);
         return 1;
     }
+    nc_sampler_seed(sampler, seed);
     t_load = now_sec() - t_load;
 
     /* Chat format used by Qwen2.5 (ChatML); special tokens are parsed from the text. */
     char *text = prompt_buf;
     size_t text_len = prompt_len;
     if (chat) {
-        const char *fmt = "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%.*s<|im_end|>\n<|im_start|>assistant\n";
-        size_t cap = strlen(fmt) + strlen(system_msg) + prompt_len + 1;
+#define CHATML "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%.*s<|im_end|>\n<|im_start|>assistant\n"
+        size_t cap = sizeof(CHATML) + strlen(system_msg) + prompt_len;
         text = malloc(cap);
-        text_len = (size_t)snprintf(text, cap, fmt, system_msg, (int)prompt_len, prompt_buf);
+        text_len = (size_t)snprintf(text, cap, CHATML, system_msg, (int)prompt_len, prompt_buf);
+#undef CHATML
     }
     size_t n_prompt = tok_encode(tok, text, text_len, chat, NULL, 0);
     int32_t *ids = n_prompt == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n_prompt + (size_t)n_predict + 1));
@@ -228,7 +176,6 @@ int main(int argc, char **argv) {
 
     int32_t eos = tok_eos(tok), im_end = tok_special(tok, "<|im_end|>"),
             eot = tok_special(tok, "<|endoftext|>");
-    cand_t *cand = malloc(sizeof(cand_t) * (size_t)m->n_vocab);
 
     double t0 = now_sec();
     if (nc_eval(ctx, ids, (int)n_prompt, 0)) {
@@ -240,7 +187,7 @@ int main(int argc, char **argv) {
     int n_gen = 0;
     double t1 = now_sec();
     for (; n_gen < n_predict; n_gen++) {
-        int32_t id = sample(nc_logits(ctx), m->n_vocab, temp, top_k, top_p, cand);
+        int32_t id = nc_sample(sampler, nc_logits(ctx), temp, top_k, top_p);
         if (id == eos || id == im_end || id == eot) break;
         if (print_ids) {
             printf("%d ", id);
@@ -266,7 +213,7 @@ int main(int argc, char **argv) {
             t_load, n_prompt, (double)n_prompt / t_prompt, n_gen,
             n_gen ? (double)n_gen / t_gen : 0.0, n_threads, precise ? "precise" : "int8");
 
-    free(cand);
+    nc_sampler_free(sampler);
     free(ids);
     if (text != prompt_buf) free(text);
     free(prompt_buf);

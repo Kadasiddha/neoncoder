@@ -6,7 +6,7 @@ CFLAGS ?= -O3 -Wall -Wextra -std=c11 $(ARCH)
 LDFLAGS += -lpthread -lm
 KERNELS = src/kernels/q4_dot_scalar.c src/kernels/q4_dot_neon.c src/kernels/q4_matmul.c src/kernels/q4q8.c src/kernels/q8q8.c src/kernels/q6k.c src/kernels/rowmm.c src/pool.c src/gguf.c src/model.c src/tokenizer.c
 HEADERS = src/kernels/q4_dot.h src/kernels/q4_matmul.h src/kernels/q4q8.h src/kernels/q8q8.h src/kernels/q6k.h src/kernels/rowmm.h src/pool.h src/gguf.h src/model.h src/tokenizer.h src/unicode_tables.h
-BINS = neoncoder bench_matmul bench_q4_matmul test_matmul test_q4q8 test_gguf test_tokenizer gguf_inspect
+BINS = neoncoder bench_matmul bench_q4_matmul bench_model test_matmul test_q4q8 test_gguf test_tokenizer test_server gguf_inspect
 
 all: $(BINS)
 
@@ -25,20 +25,30 @@ test_q4q8: $(KERNELS) $(HEADERS) tests/test_q4q8.c
 test_gguf: $(KERNELS) $(HEADERS) tests/test_gguf.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_gguf.c $(LDFLAGS)
 
+bench_model: $(KERNELS) $(HEADERS) bench/bench_model.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) bench/bench_model.c $(LDFLAGS)
+
 test_tokenizer: $(KERNELS) $(HEADERS) tests/test_tokenizer.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_tokenizer.c $(LDFLAGS)
 
-neoncoder: $(KERNELS) $(HEADERS) src/main.c
-	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/main.c $(LDFLAGS)
+APP = src/sample.c src/json.c src/http.c src/server.c
+APP_H = src/sample.h src/json.h src/http.h src/server.h
+
+neoncoder: $(KERNELS) $(HEADERS) $(APP) $(APP_H) src/main.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) $(APP) src/main.c $(LDFLAGS)
+
+test_server: src/json.c src/http.c src/json.h src/http.h tests/test_server.c
+	$(CC) $(CFLAGS) -o $@ src/json.c src/http.c tests/test_server.c $(LDFLAGS)
 
 gguf_inspect: $(KERNELS) $(HEADERS) tools/gguf_inspect.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tools/gguf_inspect.c $(LDFLAGS)
 
-test: test_matmul test_q4q8 test_gguf test_tokenizer
+test: test_matmul test_q4q8 test_gguf test_tokenizer test_server
 	./test_matmul
 	./test_q4q8
 	./test_gguf
 	./test_tokenizer
+	./test_server
 
 run: bench_matmul bench_q4_matmul
 	./bench_matmul

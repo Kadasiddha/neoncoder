@@ -1,0 +1,829 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+#include "http.h"
+#include "json.h"
+#include "model.h"
+#include "sample.h"
+#include "server.h"
+#include "tokenizer.h"
+
+#define MAX_STOPS 4
+#define READ_TIMEOUT_SEC 10
+#define REQUEST_DEADLINE_SEC 30
+#define DEFAULT_SYSTEM "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+typedef struct {
+    nc_model_t *m;
+    tok_t *tok;
+    nc_ctx_t *ctx;
+    nc_sampler_t *sampler;
+    int n_ctx, loopback;
+    char model_id[128];
+    int32_t *cache; /* tokens whose K/V are in ctx, in order */
+    int n_cache;
+    int32_t stop_ids[3];
+    unsigned long long req_counter;
+    char *buf;
+} server_t;
+
+typedef struct {
+    float temp, top_p;
+    int top_k, max_tokens, stream, include_usage;
+    uint64_t seed;
+    const char *stop[MAX_STOPS];
+    size_t stop_len[MAX_STOPS];
+    int n_stop;
+} params_t;
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int send_all(int fd, const char *p, size_t n) {
+#ifdef MSG_NOSIGNAL
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
+    while (n) {
+        ssize_t w = send(fd, p, n, flags);
+        if (w < 0 && errno == EINTR && !g_stop) continue;
+        if (w <= 0) return -1;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static void send_response(int fd, int status, const char *type, const char *body, size_t len) {
+    char head[256];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                     status, http_reason(status), type, len);
+    if (send_all(fd, head, (size_t)n) == 0 && len) send_all(fd, body, len);
+}
+
+static void send_error(int fd, int status, const char *message) {
+    sb_t b = {0};
+    sb_puts(&b, "{\"error\":{\"message\":");
+    sb_json_str(&b, message, strlen(message));
+    sb_printf(&b, ",\"type\":\"%s\",\"param\":null,\"code\":null}}",
+              status >= 500 ? "server_error" : "invalid_request_error");
+    if (!b.oom) send_response(fd, status, "application/json", b.p, b.len);
+    sb_free(&b);
+}
+
+static void send_json(int fd, sb_t *b) {
+    if (b->oom) send_error(fd, 500, "out of memory");
+    else send_response(fd, 200, "application/json", b->p, b->len);
+}
+
+/* ---- request parameters ---- */
+
+static int get_number(const json_t *body, const char *key, double lo, double hi, double *out, char *err, size_t errlen) {
+    const json_t *v = json_get(body, key);
+    if (!v || v->type == JSON_NULL) return 1;
+    if (v->type != JSON_NUMBER || v->number < lo || v->number > hi) {
+        snprintf(err, errlen, "'%s' must be a number between %g and %g", key, lo, hi);
+        return 0;
+    }
+    *out = v->number;
+    return 1;
+}
+
+static int get_int(const json_t *body, const char *key, double lo, double hi, double *out, char *err, size_t errlen) {
+    double v = *out;
+    if (!get_number(body, key, lo, hi, &v, err, errlen)) return 0;
+    if (v != (double)(long long)v) {
+        snprintf(err, errlen, "'%s' must be an integer", key);
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int parse_params(const json_t *body, params_t *p, char *err, size_t errlen) {
+    memset(p, 0, sizeof(*p));
+    double temp = 1.0, top_p = 1.0, top_k = 40, max_tokens = -1, seed = -1, n = 1;
+    if (!get_number(body, "temperature", 0, 2, &temp, err, errlen) ||
+        !get_number(body, "top_p", 0, 1, &top_p, err, errlen) ||
+        !get_int(body, "top_k", 0, 1e9, &top_k, err, errlen) ||
+        !get_int(body, "max_tokens", 1, 1e9, &max_tokens, err, errlen) ||
+        !get_int(body, "max_completion_tokens", 1, 1e9, &max_tokens, err, errlen) ||
+        !get_int(body, "seed", -9.2e18, 9.2e18, &seed, err, errlen) ||
+        !get_int(body, "n", 1, 1e9, &n, err, errlen))
+        return 0;
+    if (n != 1) {
+        snprintf(err, errlen, "only n=1 is supported");
+        return 0;
+    }
+    if (top_p <= 0) {
+        snprintf(err, errlen, "'top_p' must be greater than 0");
+        return 0;
+    }
+    const json_t *v = json_get(body, "stream");
+    if (v && v->type != JSON_NULL && v->type != JSON_BOOL) {
+        snprintf(err, errlen, "'stream' must be a boolean");
+        return 0;
+    }
+    p->stream = v && v->type == JSON_BOOL && v->boolean;
+    const json_t *so = json_get(body, "stream_options");
+    const json_t *iu = json_get(so, "include_usage");
+    p->include_usage = iu && iu->type == JSON_BOOL && iu->boolean;
+
+    const json_t *stop = json_get(body, "stop");
+    if (stop && stop->type == JSON_STRING) {
+        if (stop->len) {
+            p->stop[0] = stop->str;
+            p->stop_len[0] = stop->len;
+            p->n_stop = 1;
+        }
+    } else if (stop && stop->type == JSON_ARRAY) {
+        if (stop->count > MAX_STOPS) {
+            snprintf(err, errlen, "at most %d stop sequences are supported", MAX_STOPS);
+            return 0;
+        }
+        for (size_t i = 0; i < stop->count; i++) {
+            if (stop->items[i].type != JSON_STRING) {
+                snprintf(err, errlen, "'stop' entries must be strings");
+                return 0;
+            }
+            if (!stop->items[i].len) continue;
+            p->stop[p->n_stop] = stop->items[i].str;
+            p->stop_len[p->n_stop++] = stop->items[i].len;
+        }
+    } else if (stop && stop->type != JSON_NULL) {
+        snprintf(err, errlen, "'stop' must be a string or an array of strings");
+        return 0;
+    }
+
+    const char *unsupported[] = {"tools", "functions", "tool_choice", "function_call"};
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); i++) {
+        const json_t *u = json_get(body, unsupported[i]);
+        if (u && u->type != JSON_NULL && !(u->type == JSON_ARRAY && u->count == 0)) {
+            snprintf(err, errlen, "'%s' is not supported (tool calling is not implemented)", unsupported[i]);
+            return 0;
+        }
+    }
+    const json_t *lp = json_get(body, "logprobs");
+    if (lp && ((lp->type == JSON_BOOL && lp->boolean) || lp->type == JSON_NUMBER)) {
+        snprintf(err, errlen, "'logprobs' is not supported");
+        return 0;
+    }
+    const json_t *rf = json_get(body, "response_format");
+    const json_t *rft = json_get(rf, "type");
+    if (rf && rf->type != JSON_NULL && !(rft && rft->type == JSON_STRING && !strcmp(rft->str, "text"))) {
+        snprintf(err, errlen, "'response_format' other than text is not supported");
+        return 0;
+    }
+
+    p->temp = (float)temp;
+    p->top_p = (float)top_p;
+    p->top_k = (int)top_k;
+    p->max_tokens = (int)max_tokens;
+    p->seed = seed >= 0 ? (uint64_t)seed : (uint64_t)time(NULL) ^ ((uint64_t)clock() << 20);
+    return 1;
+}
+
+/* Qwen2.5 chat format (ChatML), with the default system message when none is given. */
+static int render_chat(const json_t *messages, sb_t *out, char *err, size_t errlen) {
+    if (!messages || messages->type != JSON_ARRAY || messages->count == 0) {
+        snprintf(err, errlen, "'messages' must be a non-empty array");
+        return 0;
+    }
+    for (size_t i = 0; i < messages->count; i++) {
+        const json_t *msg = &messages->items[i];
+        const json_t *role = json_get(msg, "role"), *content = json_get(msg, "content");
+        if (!role || role->type != JSON_STRING) {
+            snprintf(err, errlen, "messages[%zu].role must be a string", i);
+            return 0;
+        }
+        const char *r = role->str;
+        if (!strcmp(r, "developer")) r = "system";
+        if (strcmp(r, "system") && strcmp(r, "user") && strcmp(r, "assistant")) {
+            snprintf(err, errlen, "messages[%zu].role '%.32s' is not supported (use system, user or assistant)", i, role->str);
+            return 0;
+        }
+        if (i == 0 && strcmp(r, "system")) sb_puts(out, "<|im_start|>system\n" DEFAULT_SYSTEM "<|im_end|>\n");
+        sb_printf(out, "<|im_start|>%s\n", r);
+        if (content && content->type == JSON_STRING) {
+            sb_put(out, content->str, content->len);
+        } else if (content && content->type == JSON_ARRAY) {
+            for (size_t k = 0; k < content->count; k++) {
+                const json_t *part = &content->items[k];
+                const json_t *type = json_get(part, "type"), *text = json_get(part, "text");
+                if (!type || type->type != JSON_STRING || strcmp(type->str, "text") || !text ||
+                    text->type != JSON_STRING) {
+                    snprintf(err, errlen, "messages[%zu].content: only text parts are supported", i);
+                    return 0;
+                }
+                sb_put(out, text->str, text->len);
+            }
+        } else if (!(content && content->type == JSON_NULL && !strcmp(r, "assistant"))) {
+            snprintf(err, errlen, "messages[%zu].content must be a string or an array of text parts", i);
+            return 0;
+        }
+        sb_puts(out, "<|im_end|>\n");
+    }
+    sb_puts(out, "<|im_start|>assistant\n");
+    return 1;
+}
+
+/* ---- generation ---- */
+
+typedef int (*emit_fn)(void *user, const char *text, size_t len);
+
+typedef struct {
+    int prompt_tokens, completion_tokens, reused_tokens;
+    const char *finish; /* "stop", "length", or NULL if aborted */
+} gen_result_t;
+
+static int find_bytes(const char *h, size_t hn, size_t from, const char *n, size_t nn, size_t *at) {
+    for (size_t i = from; i + nn <= hn; i++)
+        if (!memcmp(h + i, n, nn)) {
+            *at = i;
+            return 1;
+        }
+    return 0;
+}
+
+static int eval_prompt(server_t *s, const int32_t *ids, int n, int *reused) {
+    *reused = 0;
+    /* Reuse the cached K/V when the new prompt strictly extends what is already evaluated. */
+    if (s->n_cache > 0 && n > s->n_cache && nc_pos(s->ctx) == s->n_cache &&
+        !memcmp(ids, s->cache, sizeof(int32_t) * (size_t)s->n_cache)) {
+        *reused = s->n_cache;
+    } else {
+        nc_reset(s->ctx);
+        s->n_cache = 0;
+    }
+    if (nc_eval(s->ctx, ids + *reused, n - *reused, 0)) {
+        nc_reset(s->ctx);
+        s->n_cache = 0;
+        return -1;
+    }
+    memcpy(s->cache + *reused, ids + *reused, sizeof(int32_t) * (size_t)(n - *reused));
+    s->n_cache = n;
+    return 0;
+}
+
+static int generate(server_t *s, const int32_t *ids, int n_ids, const params_t *p, emit_fn emit, void *user,
+                    gen_result_t *res) {
+    memset(res, 0, sizeof(*res));
+    res->prompt_tokens = n_ids;
+    if (eval_prompt(s, ids, n_ids, &res->reused_tokens)) return -1;
+    nc_sampler_seed(s->sampler, p->seed);
+
+    int room = s->n_ctx - n_ids;
+    int max_tokens = p->max_tokens > 0 && p->max_tokens < room ? p->max_tokens : room;
+    size_t max_stop = 0;
+    for (int i = 0; i < p->n_stop; i++)
+        if (p->stop_len[i] > max_stop) max_stop = p->stop_len[i];
+
+    sb_t text = {0};
+    size_t emitted = 0;
+    int rc = 0;
+    res->finish = "length";
+    for (int i = 0; i < max_tokens; i++) {
+        if (g_stop) {
+            res->finish = NULL;
+            break;
+        }
+        int32_t id = nc_sample(s->sampler, nc_logits(s->ctx), p->temp, p->top_k, p->top_p);
+        if (id == s->stop_ids[0] || id == s->stop_ids[1] || id == s->stop_ids[2]) {
+            res->finish = "stop";
+            break;
+        }
+        res->completion_tokens++;
+        size_t plen;
+        const char *piece = tok_piece(s->tok, id, &plen);
+        if (piece) sb_put(&text, piece, plen);
+        if (text.oom) {
+            rc = -1;
+            break;
+        }
+
+        size_t at, cut = text.len;
+        int hit = 0;
+        /* Emitted bytes never start a stop match (they were held back), so searching from there suffices. */
+        for (int k = 0; k < p->n_stop; k++) {
+            if (find_bytes(text.p, text.len, emitted, p->stop[k], p->stop_len[k], &at) && at < cut) {
+                cut = at;
+                hit = 1;
+            }
+        }
+        if (hit) {
+            if (cut > emitted && emit(user, text.p + emitted, cut - emitted)) res->finish = NULL;
+            else res->finish = "stop";
+            emitted = cut;
+            text.len = cut;
+            break;
+        }
+        /* Hold back bytes that could still begin a stop sequence or finish a UTF-8 character. */
+        size_t hold = max_stop ? max_stop - 1 : 0;
+        size_t safe = utf8_complete_prefix(text.p, text.len > hold ? text.len - hold : 0);
+        if (safe > emitted) {
+            if (emit(user, text.p + emitted, safe - emitted)) {
+                res->finish = NULL;
+                break;
+            }
+            emitted = safe;
+        }
+        if (i + 1 == max_tokens) break;
+        if (nc_eval(s->ctx, &id, 1, 0)) break;
+        s->cache[s->n_cache++] = id;
+    }
+    if (res->finish && text.len > emitted && emit(user, text.p + emitted, text.len - emitted)) res->finish = NULL;
+    sb_free(&text);
+    return rc;
+}
+
+/* ---- responses ---- */
+
+typedef struct {
+    server_t *s;
+    int fd, chat;
+    char id[48];
+    long created;
+    sb_t out; /* non-streaming: accumulated text */
+} reply_t;
+
+static int emit_buffer(void *user, const char *t, size_t n) {
+    reply_t *r = user;
+    sb_put(&r->out, t, n);
+    return r->out.oom ? -1 : 0;
+}
+
+static int send_sse(reply_t *r, sb_t *chunk) {
+    if (chunk->oom) return -1;
+    if (send_all(r->fd, "data: ", 6) || send_all(r->fd, chunk->p, chunk->len) || send_all(r->fd, "\n\n", 2))
+        return -1;
+    return 0;
+}
+
+static void chunk_head(reply_t *r, sb_t *b) {
+    sb_puts(b, "{\"id\":");
+    sb_json_str(b, r->id, strlen(r->id));
+    sb_printf(b, ",\"object\":\"%s\",\"created\":%ld,\"model\":", r->chat ? "chat.completion.chunk" : "text_completion",
+              r->created);
+    sb_json_str(b, r->s->model_id, strlen(r->s->model_id));
+}
+
+static int emit_stream(void *user, const char *t, size_t n) {
+    reply_t *r = user;
+    sb_t b = {0};
+    chunk_head(r, &b);
+    if (r->chat) {
+        sb_puts(&b, ",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+        sb_json_str(&b, t, n);
+        sb_puts(&b, "},\"finish_reason\":null}]}");
+    } else {
+        sb_puts(&b, ",\"choices\":[{\"text\":");
+        sb_json_str(&b, t, n);
+        sb_puts(&b, ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}");
+    }
+    int rc = send_sse(r, &b);
+    sb_free(&b);
+    return rc;
+}
+
+static void usage_json(sb_t *b, const gen_result_t *g) {
+    sb_printf(b, "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}", g->prompt_tokens,
+              g->completion_tokens, g->prompt_tokens + g->completion_tokens);
+}
+
+static void handle_generation(server_t *s, int fd, const json_t *body, int chat, gen_result_t *log) {
+    char err[256] = "";
+    params_t p;
+    if (!parse_params(body, &p, err, sizeof(err))) {
+        send_error(fd, 400, err);
+        return;
+    }
+    sb_t prompt = {0};
+    if (chat) {
+        if (!render_chat(json_get(body, "messages"), &prompt, err, sizeof(err))) {
+            send_error(fd, 400, err);
+            sb_free(&prompt);
+            return;
+        }
+    } else {
+        const json_t *pr = json_get(body, "prompt");
+        if (pr && pr->type == JSON_ARRAY && pr->count == 1) pr = &pr->items[0];
+        if (!pr || pr->type != JSON_STRING) {
+            send_error(fd, 400, "'prompt' must be a string (arrays of one string are accepted)");
+            return;
+        }
+        sb_put(&prompt, pr->str, pr->len);
+    }
+    if (prompt.oom) {
+        send_error(fd, 500, "out of memory");
+        sb_free(&prompt);
+        return;
+    }
+    /* Chat templates carry special tokens; raw completion prompts are plain text, like the CLI. */
+    size_t n = tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, NULL, 0);
+    int32_t *ids = n == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n ? n : 1));
+    if (!ids || tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, ids, n) != n) {
+        send_error(fd, 500, "tokenization failed");
+        free(ids);
+        sb_free(&prompt);
+        return;
+    }
+    sb_free(&prompt);
+    if (n == 0) {
+        send_error(fd, 400, "prompt is empty");
+        free(ids);
+        return;
+    }
+    if (n >= (size_t)s->n_ctx) {
+        snprintf(err, sizeof(err), "prompt is %zu tokens; the context holds %d (start the server with a larger -c)", n,
+                 s->n_ctx);
+        send_error(fd, 400, err);
+        free(ids);
+        return;
+    }
+
+    reply_t r = {s, fd, chat, "", (long)time(NULL), {0}};
+    snprintf(r.id, sizeof(r.id), "%s-%llx%08llx", chat ? "chatcmpl" : "cmpl", ++s->req_counter,
+             (unsigned long long)r.created & 0xFFFFFFFFull);
+    gen_result_t g;
+    if (p.stream) {
+        const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                           "Connection: close\r\n\r\n";
+        if (send_all(fd, head, strlen(head))) {
+            free(ids);
+            return;
+        }
+        if (chat) {
+            sb_t b = {0};
+            chunk_head(&r, &b);
+            sb_puts(&b, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}");
+            int bad = send_sse(&r, &b);
+            sb_free(&b);
+            if (bad) {
+                free(ids);
+                return;
+            }
+        }
+        if (generate(s, ids, (int)n, &p, emit_stream, &r, &g) == 0 && g.finish) {
+            sb_t b = {0};
+            chunk_head(&r, &b);
+            if (chat) sb_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}", g.finish);
+            else sb_printf(&b, ",\"choices\":[{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"%s\"}]}", g.finish);
+            int bad = send_sse(&r, &b);
+            if (!bad && p.include_usage) {
+                b.len = 0;
+                chunk_head(&r, &b);
+                sb_puts(&b, ",\"choices\":[],");
+                usage_json(&b, &g);
+                sb_puts(&b, "}");
+                bad = send_sse(&r, &b);
+            }
+            if (!bad) send_all(fd, "data: [DONE]\n\n", 14);
+            sb_free(&b);
+        }
+    } else {
+        if (generate(s, ids, (int)n, &p, emit_buffer, &r, &g) || !g.finish) {
+            if (!g_stop) send_error(fd, 500, "generation failed");
+        } else {
+            sb_t b = {0};
+            sb_puts(&b, "{\"id\":");
+            sb_json_str(&b, r.id, strlen(r.id));
+            sb_printf(&b, ",\"object\":\"%s\",\"created\":%ld,\"model\":", chat ? "chat.completion" : "text_completion",
+                      r.created);
+            sb_json_str(&b, s->model_id, strlen(s->model_id));
+            sb_puts(&b, ",\"choices\":[{\"index\":0,");
+            if (chat) {
+                sb_puts(&b, "\"message\":{\"role\":\"assistant\",\"content\":");
+                sb_json_str(&b, r.out.p ? r.out.p : "", r.out.len);
+                sb_puts(&b, "},");
+            } else {
+                sb_puts(&b, "\"text\":");
+                sb_json_str(&b, r.out.p ? r.out.p : "", r.out.len);
+                sb_puts(&b, ",\"logprobs\":null,");
+            }
+            sb_printf(&b, "\"finish_reason\":\"%s\"}],", g.finish);
+            usage_json(&b, &g);
+            sb_puts(&b, "}");
+            send_json(fd, &b);
+            sb_free(&b);
+        }
+    }
+    *log = g;
+    sb_free(&r.out);
+    free(ids);
+}
+
+/* ---- connection handling ---- */
+
+static int read_more(int fd, char *buf, size_t cap, size_t *got, double deadline) {
+    if (*got >= cap) return -1;
+    while (!g_stop && now_sec() < deadline) {
+        ssize_t r = recv(fd, buf + *got, cap - *got, 0);
+        if (r > 0) {
+            *got += (size_t)r;
+            return 0;
+        }
+        if (r == 0) return -1;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+    }
+    return -2;
+}
+
+static void handle_connection(server_t *s, int fd) {
+    double t0 = now_sec(), deadline = t0 + REQUEST_DEADLINE_SEC;
+    char *buf = s->buf;
+    size_t cap = HTTP_MAX_HEAD + HTTP_MAX_BODY, got = 0;
+    http_req_t req;
+    int st;
+    while ((st = http_parse_head(buf, got, &req)) == 0) {
+        int r = read_more(fd, buf, HTTP_MAX_HEAD < cap ? HTTP_MAX_HEAD : cap, &got, deadline);
+        if (r == -2) {
+            if (got) send_error(fd, 408, "request timed out");
+            return;
+        }
+        if (r < 0) return;
+    }
+    if (st != 1) {
+        send_error(fd, st, "malformed or unsupported HTTP request");
+        fprintf(stderr, "[serve] rejected request: %d %s\n", st, http_reason(st));
+        return;
+    }
+    if (s->loopback && req.host[0] && !http_host_is_loopback(req.host)) {
+        send_error(fd, 403, "Host header does not name this loopback server");
+        return;
+    }
+    int is_get = !strcmp(req.method, "GET"), is_post = !strcmp(req.method, "POST");
+    const char *path = req.path;
+    if (!strncmp(path, "/v1/", 4)) path += 3;
+
+    if (!strcmp(path, "/health") || !strcmp(path, "/models")) {
+        if (!is_get) {
+            send_error(fd, 405, "use GET");
+            return;
+        }
+        sb_t b = {0};
+        if (!strcmp(path, "/health")) {
+            sb_puts(&b, "{\"status\":\"ok\"}");
+        } else {
+            sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
+            sb_json_str(&b, s->model_id, strlen(s->model_id));
+            sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"neoncoder\"}]}", (long)time(NULL));
+        }
+        send_json(fd, &b);
+        sb_free(&b);
+        return;
+    }
+    int chat = !strcmp(path, "/chat/completions");
+    if (!chat && strcmp(path, "/completions")) {
+        send_error(fd, 404, "unknown endpoint");
+        return;
+    }
+    if (!is_post) {
+        send_error(fd, 405, "use POST");
+        return;
+    }
+    if (!req.json) {
+        send_error(fd, 415, "Content-Type must be application/json");
+        return;
+    }
+    if (!req.has_length) {
+        send_error(fd, 411, "Content-Length is required");
+        return;
+    }
+    if (req.expect_continue && send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25)) return;
+    while (got < req.head_len + req.content_length) {
+        int r = read_more(fd, buf, req.head_len + req.content_length, &got, deadline);
+        if (r == -2) {
+            send_error(fd, 408, "request body timed out");
+            return;
+        }
+        if (r < 0) return;
+    }
+    char err[128];
+    json_doc_t *doc = json_parse(buf + req.head_len, req.content_length, err, sizeof(err));
+    if (!doc || json_root(doc)->type != JSON_OBJECT) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "invalid JSON body: %s", doc ? "expected an object" : err);
+        send_error(fd, 400, msg);
+        json_free(doc);
+        return;
+    }
+    gen_result_t g = {0};
+    double tg = now_sec();
+    handle_generation(s, fd, json_root(doc), chat, &g);
+    json_free(doc);
+    double dt = now_sec() - tg;
+    if (g.prompt_tokens)
+        fprintf(stderr, "[serve] %s %d prompt tokens (%d reused), %d generated in %.2f s (%.1f tok/s), finish=%s\n",
+                req.path, g.prompt_tokens, g.reused_tokens, g.completion_tokens, dt,
+                dt > 0 ? g.completion_tokens / dt : 0.0, g.finish ? g.finish : "aborted");
+}
+
+/*
+ * Closing with unread input makes the kernel send RST, which can destroy an
+ * error response the client hasn't read yet. Half-close, then briefly drain.
+ */
+static void linger_close(int fd) {
+    shutdown(fd, SHUT_WR);
+    struct timeval tv = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char sink[16384];
+    size_t total = 0;
+    double deadline = now_sec() + 2.0;
+    while (total < 2 * (HTTP_MAX_HEAD + HTTP_MAX_BODY) && now_sec() < deadline) {
+        ssize_t r = recv(fd, sink, sizeof(sink), 0);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    close(fd);
+}
+
+/* ---- setup ---- */
+
+static void serve_usage(const char *argv0) {
+    fprintf(stderr,
+            "usage: %s serve -m model.gguf [options]\n"
+            "  --host ADDR  address to listen on (default 127.0.0.1; anything else exposes the model on your network)\n"
+            "  --port N     port (default 8080; 0 picks a free one)\n"
+            "  -t N         threads\n"
+            "  -c N         context size (default 4096)\n"
+            "  --precise    fp32 activations in every matmul\n"
+            "Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health\n",
+            argv0);
+}
+
+int nc_default_threads(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __APPLE__
+    /* Efficiency cores slow memory-bound matvec down; use performance cores when known. */
+    int perf = 0;
+    size_t sz = sizeof(perf);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf, &sz, NULL, 0) == 0 && perf > 0) n = perf;
+#endif
+    return n > 0 ? (int)n : 4;
+}
+
+int serve_main(int argc, char **argv) {
+    const char *model_path = NULL, *host = "127.0.0.1";
+    int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int more = i + 1 < argc;
+        if (!strcmp(a, "-m") && more) model_path = argv[++i];
+        else if (!strcmp(a, "--host") && more) host = argv[++i];
+        else if (!strcmp(a, "--port") && more) port = atoi(argv[++i]);
+        else if (!strcmp(a, "-t") && more) n_threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-c") && more) n_ctx = atoi(argv[++i]);
+        else if (!strcmp(a, "--precise")) precise = 1;
+        else {
+            serve_usage("neoncoder");
+            return 2;
+        }
+    }
+    if (!model_path || port < 0 || port > 65535 || n_ctx < 16) {
+        serve_usage("neoncoder");
+        return 2;
+    }
+    if (n_threads <= 0) n_threads = nc_default_threads();
+
+    server_t s = {0};
+    char err[512];
+    s.m = nc_model_load(model_path, err, sizeof(err));
+    if (!s.m) {
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
+    s.tok = tok_load(s.m->gguf, err, sizeof(err));
+    s.ctx = s.tok ? nc_ctx_create(s.m, n_ctx, n_threads, precise, err, sizeof(err)) : NULL;
+    s.sampler = nc_sampler_create(s.m->n_vocab);
+    s.cache = malloc(sizeof(int32_t) * (size_t)n_ctx);
+    s.buf = malloc(HTTP_MAX_HEAD + HTTP_MAX_BODY);
+    if (!s.tok || !s.ctx || !s.sampler || !s.cache || !s.buf) {
+        fprintf(stderr, "error: %s\n", s.tok && s.ctx ? "out of memory" : err);
+        return 1;
+    }
+    s.n_ctx = n_ctx;
+    s.stop_ids[0] = tok_eos(s.tok);
+    s.stop_ids[1] = tok_special(s.tok, "<|im_end|>");
+    s.stop_ids[2] = tok_special(s.tok, "<|endoftext|>");
+    gguf_str_t name;
+    if (gguf_get_str(s.m->gguf, "general.name", &name) && name.len) {
+        snprintf(s.model_id, sizeof(s.model_id), "%.*s", (int)(name.len < 100 ? name.len : 100), name.ptr);
+    } else {
+        const char *base = strrchr(model_path, '/');
+        snprintf(s.model_id, sizeof(s.model_id), "%s", base ? base + 1 : model_path);
+    }
+
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+    char port_s[8];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    int gai = getaddrinfo(host, port_s, &hints, &ai);
+    if (gai) {
+        fprintf(stderr, "error: cannot resolve %s: %s\n", host, gai_strerror(gai));
+        return 1;
+    }
+    int lfd = -1;
+    struct addrinfo *a;
+    for (a = ai; a; a = a->ai_next) {
+        lfd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (lfd < 0) continue;
+        int one = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(lfd, a->ai_addr, a->ai_addrlen) == 0 && listen(lfd, 16) == 0) break;
+        close(lfd);
+        lfd = -1;
+    }
+    if (lfd < 0) {
+        fprintf(stderr, "error: cannot listen on %s:%d: %s\n", host, port, strerror(errno));
+        freeaddrinfo(ai);
+        return 1;
+    }
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    getsockname(lfd, (struct sockaddr *)&ss, &sl);
+    char addr[INET6_ADDRSTRLEN] = "?";
+    int bound_port = 0;
+    if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *in = (struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &in->sin_addr, addr, sizeof(addr));
+        bound_port = ntohs(in->sin_port);
+        s.loopback = (ntohl(in->sin_addr.s_addr) >> 24) == 127;
+    } else if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &in6->sin6_addr, addr, sizeof(addr));
+        bound_port = ntohs(in6->sin6_port);
+        s.loopback = IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr);
+    }
+    freeaddrinfo(ai);
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s\n", s.model_id, n_threads, n_ctx,
+            precise ? ", precise" : "");
+    fprintf(stderr, "neoncoder serve: listening on http://%s%s%s:%d/v1 (one request at a time; Ctrl-C to stop)\n",
+            ss.ss_family == AF_INET6 ? "[" : "", addr, ss.ss_family == AF_INET6 ? "]" : "", bound_port);
+    if (!s.loopback) fprintf(stderr, "neoncoder serve: warning: not bound to loopback; anyone who can reach this address can use the model\n");
+
+    while (!g_stop) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            fprintf(stderr, "[serve] accept failed: %s\n", strerror(errno));
+            break;
+        }
+        struct timeval tv = {READ_TIMEOUT_SEC, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        handle_connection(&s, fd);
+        linger_close(fd);
+    }
+    fprintf(stderr, "\nneoncoder serve: shutting down\n");
+    close(lfd);
+    free(s.buf);
+    free(s.cache);
+    nc_sampler_free(s.sampler);
+    nc_ctx_free(s.ctx);
+    tok_free(s.tok);
+    nc_model_free(s.m);
+    return 0;
+}

@@ -1,0 +1,281 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/http.h"
+#include "../src/json.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define EXPECT(cond, ...)                 \
+    do {                                  \
+        checks++;                         \
+        if (!(cond)) {                    \
+            failures++;                   \
+            printf("FAIL: " __VA_ARGS__); \
+            printf("\n");                 \
+        }                                 \
+    } while (0)
+
+static json_doc_t *parse(const char *s) {
+    char err[128];
+    return json_parse(s, strlen(s), err, sizeof(err));
+}
+
+static void check_json_valid(void) {
+    json_doc_t *d = parse(" {\"a\": [1, -0, 2.5e3, -12.25e-2, true, false, null], \"b\": {\"c\": \"x\"}, \"e\": [], \"f\": {}} ");
+    EXPECT(d, "valid document rejected");
+    if (d) {
+        const json_t *r = json_root(d), *a = json_get(r, "a");
+        EXPECT(r->type == JSON_OBJECT && r->count == 4, "root object");
+        EXPECT(a && a->type == JSON_ARRAY && a->count == 7, "array");
+        if (a && a->count == 7) {
+            EXPECT(a->items[0].number == 1 && a->items[2].number == 2500 && a->items[3].number == -0.1225, "numbers");
+            EXPECT(a->items[4].type == JSON_BOOL && a->items[4].boolean && !a->items[5].boolean, "bools");
+            EXPECT(a->items[6].type == JSON_NULL, "null");
+        }
+        const json_t *c = json_get(json_get(r, "b"), "c");
+        EXPECT(c && c->type == JSON_STRING && !strcmp(c->str, "x"), "nested lookup");
+        EXPECT(json_get(r, "e")->count == 0 && json_get(r, "f")->type == JSON_OBJECT, "empty containers");
+        EXPECT(!json_get(r, "zz") && !json_get(NULL, "a") && !json_get(a, "a"), "missing / non-object lookup");
+        json_free(d);
+    }
+
+    struct { const char *in; const char *out; size_t len; } strs[] = {
+        {"\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"", "\"\\/\b\f\n\r\t", 8},
+        {"\"\\u0041\\u00e9\\u4e2d\"", "A\xC3\xA9\xE4\xB8\xAD", 6},
+        {"\"\\ud83d\\ude00\"", "\xF0\x9F\x98\x80", 4},
+        {"\"\\ud83d\"", "\xEF\xBF\xBD", 3},
+        {"\"\\ude00x\"", "\xEF\xBF\xBDx", 4},
+        {"\"\\ud83dA\"", "\xEF\xBF\xBD" "A", 4},
+        {"\"a\\u0000b\"", "a\0b", 3},
+        {"\"caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80\"", "caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80", 14},
+    };
+    for (size_t i = 0; i < sizeof(strs) / sizeof(*strs); i++) {
+        d = parse(strs[i].in);
+        const json_t *r = d ? json_root(d) : NULL;
+        EXPECT(r && r->type == JSON_STRING && r->len == strs[i].len && !memcmp(r->str, strs[i].out, strs[i].len),
+               "string case %zu decoded wrong", i);
+        json_free(d);
+    }
+}
+
+static void check_json_invalid(void) {
+    const char *bad[] = {
+        "", " ", "{", "}", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "[1 2]", "01", "1.", ".5", "+1", "--1",
+        "1e", "1e+", "-", "\"abc", "\"a\nb\"", "\"\\x\"", "\"\\u12\"", "\"\\u12G4\"", "tru", "nul", "NaN",
+        "Infinity", "'a'", "[1] 2", "{\"a\":1}}", "// c\n1", "\"\xC0\x80\"", "\"\xED\xA0\x80\"",
+        "\"\xF5\x80\x80\x80\"", "\"\xE4\xB8\"", "\"\x80\"", "[\"\\", "123456789012345678901234567890123456789012345678901234567890123456789",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        json_doc_t *d = parse(bad[i]);
+        EXPECT(!d, "invalid JSON accepted: case %zu", i);
+        json_free(d);
+    }
+    char deep[200];
+    for (int depth = 63; depth <= 65; depth++) {
+        memset(deep, '[', (size_t)depth);
+        memset(deep + depth, ']', (size_t)depth);
+        deep[2 * depth] = 0;
+        json_doc_t *d = parse(deep);
+        EXPECT((d != NULL) == (depth <= 64), "nesting depth %d %s", depth, d ? "accepted" : "rejected");
+        json_free(d);
+    }
+}
+
+/*
+ * Valid UTF-8 must survive encode -> decode exactly; arbitrary bytes must
+ * decode to the same string after re-encoding (invalid bytes become U+FFFD once).
+ */
+static int decode_one(const char *enc, size_t n, char **out, size_t *len) {
+    char err[64];
+    json_doc_t *d = json_parse(enc, n, err, sizeof(err));
+    if (!d || json_root(d)->type != JSON_STRING) {
+        json_free(d);
+        return 0;
+    }
+    *len = json_root(d)->len;
+    *out = malloc(*len + 1);
+    memcpy(*out, json_root(d)->str, *len);
+    json_free(d);
+    return 1;
+}
+
+static void check_roundtrip(void) {
+    srand(5);
+    const char *pieces[] = {"a", "Z", " ", "\\", "\"", "\n", "\t", "\x01", "\x1f", "\x7f", "/", "\xC3\xA9",
+                            "\xE4\xB8\xAD", "\xF0\x9F\x98\x80", "\xEF\xBF\xBD", "\xE2\x80\xA8", "\0"};
+    int bad_valid = 0, bad_any = 0;
+    for (int r = 0; r < 20000; r++) {
+        char in[256];
+        size_t n = 0;
+        if (r % 2 == 0) {
+            for (int k = rand() % 24; k > 0; k--) {
+                const char *pc = pieces[rand() % (int)(sizeof(pieces) / sizeof(*pieces))];
+                size_t pl = pc[0] ? strlen(pc) : 1; /* the "\0" piece is one NUL byte */
+                memcpy(in + n, pc, pl);
+                n += pl;
+            }
+        } else {
+            n = (size_t)(rand() % 64);
+            for (size_t i = 0; i < n; i++) in[i] = (char)(rand() % 256);
+        }
+        sb_t e1 = {0};
+        sb_json_str(&e1, in, n);
+        char *d1 = NULL, *d2 = NULL;
+        size_t l1 = 0, l2 = 0;
+        int ok = decode_one(e1.p, e1.len, &d1, &l1);
+        if (r % 2 == 0) {
+            bad_valid += !ok || l1 != n || memcmp(d1, in, n);
+        } else if (ok) {
+            sb_t e2 = {0};
+            sb_json_str(&e2, d1, l1);
+            ok = decode_one(e2.p, e2.len, &d2, &l2) && l2 == l1 && !memcmp(d1, d2, l1);
+            sb_t e3 = {0};
+            if (ok) sb_json_str(&e3, d2, l2);
+            ok = ok && e3.len == e2.len && !memcmp(e3.p, e2.p, e2.len);
+            sb_free(&e2);
+            sb_free(&e3);
+        }
+        bad_any += !ok;
+        free(d1);
+        free(d2);
+        sb_free(&e1);
+    }
+    EXPECT(bad_valid == 0, "valid UTF-8 round-trip: %d of 10000 failed", bad_valid);
+    EXPECT(bad_any == 0, "arbitrary-byte round-trip: %d of 20000 failed", bad_any);
+
+    sb_t b = {0};
+    sb_json_str(&b, "a\xE4\xB8\xADz\xFF", 6);
+    EXPECT(!strcmp(b.p, "\"a\xE4\xB8\xADz\\ufffd\""), "invalid byte replaced: %s", b.p);
+    sb_free(&b);
+}
+
+static void check_utf8_prefix(void) {
+    EXPECT(utf8_complete_prefix("abc", 3) == 3, "ascii");
+    EXPECT(utf8_complete_prefix("a\xE4\xB8", 3) == 1, "partial 3-byte");
+    EXPECT(utf8_complete_prefix("a\xE4\xB8\xAD", 4) == 4, "complete 3-byte");
+    EXPECT(utf8_complete_prefix("\xF0\x9F\x98", 3) == 0, "partial 4-byte");
+    EXPECT(utf8_complete_prefix("a\xC3", 2) == 1, "partial 2-byte");
+    EXPECT(utf8_complete_prefix("\x80\x80", 2) == 2, "stray continuations pass through");
+    EXPECT(utf8_complete_prefix("", 0) == 0, "empty");
+}
+
+static int head(const char *s, http_req_t *r) { return http_parse_head(s, strlen(s), r); }
+
+static void check_http(void) {
+    http_req_t r;
+    int st = head("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: localhost:8080\r\ncontent-TYPE: application/json; charset=utf-8\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\nBODY", &r);
+    EXPECT(st == 1 && !strcmp(r.method, "POST") && !strcmp(r.path, "/v1/chat/completions") && r.json &&
+               r.content_length == 42 && r.has_length && r.expect_continue && !strcmp(r.host, "localhost:8080"),
+           "valid request parsed (st=%d)", st);
+    EXPECT(r.head_len == strlen("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: localhost:8080\r\ncontent-TYPE: application/json; charset=utf-8\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n"), "head_len");
+    EXPECT(head("GET /health HTTP/1.0\r\n\r\n", &r) == 1 && !r.has_length, "HTTP/1.0 no headers");
+    EXPECT(head("GET /health HTTP/1.1\r\nHost: x", &r) == 0, "incomplete");
+    EXPECT(head("", &r) == 0, "empty");
+
+    struct { const char *req; int status; } cases[] = {
+        {"GET /x HTTP/2.0\r\n\r\n", 505},
+        {"GET /x\r\n\r\n", 400},
+        {"GET  /x HTTP/1.1\r\n\r\n", 400},
+        {"G(T /x HTTP/1.1\r\n\r\n", 400},
+        {"GETTINGLONG /x HTTP/1.1\r\n\r\n", 501},
+        {"GET x HTTP/1.1\r\n\r\n", 400},
+        {"GET /a b HTTP/1.1\r\n\r\n", 400},
+        {"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 411},
+        {"POST /x HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n", 413},
+        {"POST /x HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n", 413},
+        {"POST /x HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 400},
+        {"POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400},
+        {"POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n", 400},
+        {"GET /x HTTP/1.1\r\nNoColon\r\n\r\n", 400},
+        {"GET /x HTTP/1.1\r\n folded: x\r\n\r\n", 400},
+        {"GET /x HTTP/1.1\r\nBad Name: x\r\n\r\n", 400},
+        {"GET /x HTTP/1.1\r\nExpect: something\r\n\r\n", 400},
+        {"GET /x HTTP/1.1\r\nX: a\x01" "b\r\n\r\n", 400},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        st = head(cases[i].req, &r);
+        EXPECT(st == cases[i].status, "http case %zu: got %d, want %d", i, st, cases[i].status);
+    }
+    char nul[] = "GET /x HTTP/1.1\r\nA: b\0c\r\n\r\n";
+    EXPECT(http_parse_head(nul, sizeof(nul) - 1, &r) == 400, "NUL in head");
+
+    char big[HTTP_MAX_HEAD + 64];
+    memset(big, 'a', sizeof(big));
+    memcpy(big, "GET /x HTTP/1.1\r\nX: ", 20);
+    EXPECT(http_parse_head(big, sizeof(big), &r) == 431, "oversized head");
+    char path[700] = "GET /";
+    memset(path + 5, 'p', 600);
+    strcpy(path + 605, " HTTP/1.1\r\n\r\n");
+    EXPECT(head(path, &r) == 414, "long path");
+    sb_t many = {0};
+    sb_puts(&many, "GET /x HTTP/1.1\r\n");
+    for (int i = 0; i < HTTP_MAX_HEADERS + 1; i++) sb_printf(&many, "H%d: v\r\n", i);
+    sb_puts(&many, "\r\n");
+    EXPECT(http_parse_head(many.p, many.len, &r) == 431, "too many headers");
+    sb_free(&many);
+
+    const char *loop_ok[] = {"localhost", "localhost:8080", "LOCALHOST", "127.0.0.1", "127.0.0.1:1", "[::1]", "[::1]:8080"};
+    const char *loop_bad[] = {"evil.com", "localhost.evil.com", "127.0.0.1.evil.com", "[::1]x", "[::2]:80", "", "127.0.0.2"};
+    for (size_t i = 0; i < sizeof(loop_ok) / sizeof(*loop_ok); i++)
+        EXPECT(http_host_is_loopback(loop_ok[i]), "loopback host rejected: %s", loop_ok[i]);
+    for (size_t i = 0; i < sizeof(loop_bad) / sizeof(*loop_bad); i++)
+        EXPECT(!http_host_is_loopback(loop_bad[i]), "non-loopback host accepted: '%s'", loop_bad[i]);
+}
+
+/* Random damage to valid inputs: parsers must never crash or read out of bounds (run under ASan). */
+static void fuzz(int rounds) {
+    const char *seeds_json[] = {
+        "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi \\u00e9 \\ud83d\\ude00\"}],\"stream\":true,\"stop\":[\"a\",\"b\"],\"temperature\":0.5e0}",
+        "[1,[2,[3,{\"a\":null,\"b\":false}]],\"x\\n\\t\\\"\"]",
+    };
+    const char *seed_http = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"prompt\":1}";
+    srand(11);
+    int ok_json = 0, ok_http = 0;
+    for (int r = 0; r < rounds; r++) {
+        const char *src = r % 3 == 2 ? seed_http : seeds_json[r % 2];
+        size_t n = strlen(src);
+        char *m = malloc(n);
+        memcpy(m, src, n);
+        for (int e = 0, k = 1 + rand() % 4; e < k && n; e++) {
+            size_t at = (size_t)rand() % n;
+            switch (rand() % 4) {
+            case 0: m[at] = (char)rand(); break;
+            case 1: m[at] ^= (char)(1 << (rand() % 8)); break;
+            case 2: m[at] = "{}[]\",:\\\r\n 0e-"[rand() % 15]; break;
+            default: n = at; break;
+            }
+        }
+        if (r % 3 == 2) {
+            http_req_t req;
+            ok_http += http_parse_head(m, n, &req) == 1;
+        } else {
+            char err[64];
+            json_doc_t *d = json_parse(m, n, err, sizeof(err));
+            if (d) {
+                ok_json++;
+                sb_t b = {0};
+                const json_t *root = json_root(d);
+                if (root->type == JSON_OBJECT)
+                    for (size_t i = 0; i < root->count; i++) sb_json_str(&b, root->keys[i], root->key_lens[i]);
+                sb_free(&b);
+            }
+            json_free(d);
+        }
+        free(m);
+    }
+    printf("fuzz: %d rounds, %d damaged JSON docs and %d damaged requests still parsed\n", rounds, ok_json, ok_http);
+}
+
+int main(int argc, char **argv) {
+    check_json_valid();
+    check_json_invalid();
+    check_roundtrip();
+    check_utf8_prefix();
+    check_http();
+    fuzz(argc > 1 ? atoi(argv[1]) : 30000);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

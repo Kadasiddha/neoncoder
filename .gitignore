@@ -2,6 +2,7 @@
 *.o
 .DS_Store
 bench_matmul
+bench_model
 bench_q4_matmul
 gguf_inspect
 models/
@@ -9,5 +10,6 @@ neoncoder
 test_gguf
 test_matmul
 test_q4q8
+test_server
 test_tokenizer
 tests/data/
