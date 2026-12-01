@@ -125,6 +125,10 @@ static void build_tensors(void) {
 }
 
 /* Writes a GGUF file; `skip`/`override` let callers produce broken variants. */
+/* RoPE settings for the next write_model and for the reference: 0 = omit the key. */
+static int w_rope_dims = 0;
+static float w_rope_factor = 0.0f;
+
 static char *write_model(const char *arch, const char *skip, const char *override_name,
                          uint32_t override_type, uint64_t override_rows, uint32_t head_count) {
     buf_t b = {0};
@@ -133,7 +137,7 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     u32(&b, 0x46554747u);
     u32(&b, 3);
     u64(&b, (uint64_t)count);
-    u64(&b, 9);
+    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0));
     char key[96];
     str(&b, "general.architecture"); u32(&b, 8); str(&b, arch);
 #define K(s) (snprintf(key, sizeof(key), "%s.%s", arch, s), key)
@@ -145,6 +149,11 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     kv_u32(&b, K("context_length"), CTX);
     kv_f32(&b, K("attention.layer_norm_rms_epsilon"), 1e-6f);
     kv_f32(&b, K("rope.freq_base"), 10000.0f);
+    if (w_rope_dims) kv_u32(&b, K("rope.dimension_count"), (uint32_t)w_rope_dims);
+    if (w_rope_factor > 0) {
+        str(&b, K("rope.scaling.type")); u32(&b, 8); str(&b, "linear");
+        kv_f32(&b, K("rope.scaling.factor"), w_rope_factor);
+    }
 #undef K
 
     uint64_t off = 0;
@@ -233,12 +242,18 @@ static void rms(const double *x, const float *w, double *out, int n) {
     for (int i = 0; i < n; i++) out[i] = x[i] * sc * w[i];
 }
 
+static int ref_neox = 1, ref_dims = HD;
+static double ref_pos_scale = 1.0;
+
+/* NEOX pairs (i, i + dims/2); the original style pairs (2i, 2i+1); dims past ref_dims are not rotated. */
 static void rope(double *v, int heads, int pos) {
     for (int h = 0; h < heads; h++)
-        for (int i = 0; i < HD / 2; i++) {
-            double th = pos * pow(10000.0, -2.0 * i / HD), a = v[h * HD + i], b = v[h * HD + i + HD / 2];
-            v[h * HD + i] = a * cos(th) - b * sin(th);
-            v[h * HD + i + HD / 2] = a * sin(th) + b * cos(th);
+        for (int i = 0; i < ref_dims / 2; i++) {
+            double th = pos * ref_pos_scale * pow(10000.0, -2.0 * i / ref_dims);
+            int ia = ref_neox ? i : 2 * i, ib = ref_neox ? i + ref_dims / 2 : 2 * i + 1;
+            double a = v[h * HD + ia], b = v[h * HD + ib];
+            v[h * HD + ia] = a * cos(th) - b * sin(th);
+            v[h * HD + ib] = a * sin(th) + b * cos(th);
         }
 }
 
@@ -340,13 +355,21 @@ static void expect_load_error(const char *what, char *path, const char *needle) 
     free(path);
 }
 
-int main(void) {
-    build_tensors();
-    char *path = write_model("qwen2", NULL, NULL, 999, 0, H);
+/* Loads a synthetic model with the given RoPE variant and checks it against the double reference. */
+static void check_model(const char *arch, int rope_dims, float factor, int full) {
+    w_rope_dims = rope_dims == HD ? 0 : rope_dims;
+    w_rope_factor = factor;
+    ref_neox = !strcmp(arch, "qwen2");
+    ref_dims = rope_dims;
+    ref_pos_scale = factor > 0 ? 1.0 / factor : 1.0;
+    printf("-- %s, rope over %d of %d dims, linear scaling %g\n", arch, rope_dims, HD, factor > 0 ? factor : 1.0);
+    char *path = write_model(arch, NULL, NULL, 999, 0, H);
+    w_rope_dims = 0;
+    w_rope_factor = 0;
     char err[256];
     nc_model_t *m = nc_model_load(path, err, sizeof(err));
-    EXPECT(m != NULL, "load: %s", err);
-    if (!m) return 1;
+    EXPECT(m != NULL, "%s load: %s", arch, err);
+    if (!m) return;
     EXPECT(m->n_layer == L && m->d_model == D && m->n_head == H && m->n_head_kv == HKV &&
                m->head_dim == HD && m->n_vocab == V && m->output.type == 8,
            "hyperparameters");
@@ -368,7 +391,7 @@ int main(void) {
         const int threads[] = {1, 3, 4, 8};
         for (int ti = 0; ti < 4; ti++)
             for (int obo = 0; obo <= 1; obo++) {
-                if (threads[ti] == 4 && !obo) continue;
+                if ((threads[ti] == 4 && !obo) || (!full && threads[ti] != 4)) continue;
                 float *o = run(m, ids, N, threads[ti], precise, obo);
                 EXPECT(!memcmp(o, base[precise], sizeof(float) * N * V),
                        "%s, %d threads, %s: not bitwise equal to batched 4-thread run",
@@ -377,6 +400,15 @@ int main(void) {
             }
     }
 
+    if (!full) {
+        free(base[0]);
+        free(base[1]);
+        free(ref);
+        nc_model_free(m);
+        unlink(path);
+        free(path);
+        return;
+    }
     nc_ctx_t *c = nc_ctx_create(m, 16, 2, 0, err, sizeof(err));
     int32_t bad[2] = {V, 0}, neg = -1;
     EXPECT(nc_eval(c, bad, 1, 0) == -1 && nc_eval(c, &neg, 1, 0) == -1 && nc_pos(c) == 0,
@@ -400,8 +432,16 @@ int main(void) {
     nc_model_free(m);
     unlink(path);
     free(path);
+}
 
-    expect_load_error("wrong architecture", write_model("llama", NULL, NULL, 999, 0, H), "unsupported architecture");
+int main(void) {
+    build_tensors();
+    check_model("qwen2", HD, 0, 1);
+    check_model("llama", HD, 4.0f, 0);
+    check_model("qwen2", HD / 2, 0, 0);
+    check_model("llama", HD / 2, 0, 0);
+
+    expect_load_error("wrong architecture", write_model("gemma", NULL, NULL, 999, 0, H), "unsupported architecture");
     expect_load_error("missing tensor", write_model("qwen2", "blk.1.ffn_up.weight", NULL, 999, 0, H), "missing tensor 'blk.1.ffn_up.weight'");
     expect_load_error("wrong shape", write_model("qwen2", NULL, "blk.0.attn_k.weight", 999, 3 * KVD, H), "blk.0.attn_k.weight");
     expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q8_0 and Q6_K");

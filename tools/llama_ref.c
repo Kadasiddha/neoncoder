@@ -17,7 +17,7 @@ static int argmax(const float *l, int n) { int b = 0; for (int i = 1; i < n; i++
 
 int main(int argc, char **argv) {
     const char *model = NULL, *ids_path = NULL, *out = NULL, *text_path = NULL;
-    int threads = 4, gen = 0, exact = 0;
+    int threads = 4, gen = 0, exact = 0, add_special = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m")) model = argv[++i];
         else if (!strcmp(argv[i], "-i")) ids_path = argv[++i];
@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-t")) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--gen")) gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--exact")) exact = 1;
+        else if (!strcmp(argv[i], "--add-special")) add_special = 1;
     }
     int32_t ids[4096]; int n = 0;
     if (ids_path) {
@@ -55,7 +56,7 @@ int main(int argc, char **argv) {
         FILE *f = fopen(text_path, "rb");
         size_t len = fread(text, 1, sizeof(text), f);
         fclose(f);
-        n = llama_tokenize(vocab, text, (int32_t)len, ids, 4096, 0, 1);
+        n = llama_tokenize(vocab, text, (int32_t)len, ids, 4096, add_special, 1);
         printf("prompt_ids");
         for (int i = 0; i < n; i++) printf(" %d", ids[i]);
         printf("\n");

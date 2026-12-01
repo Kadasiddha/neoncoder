@@ -68,7 +68,57 @@ static void print_escaped(const char *s, size_t n) {
     printf(n > 120 ? "...\"" : "\"");
 }
 
+/*
+ * Text a plain (no control tokens) round trip should give back: the NFC form
+ * for normalizing tokenizers; otherwise the input itself, except that bytes
+ * never valid in UTF-8 (0xC0, 0xC1, 0xF5-0xFF) come back as the characters
+ * U+00C0-U+00FF, because DeepSeek-Coder only has those as added tokens.
+ */
+static char *expected_plain(const tok_t *t, const char *s, size_t len, size_t *out_len) {
+    if (tok_normalizes(t)) return nfc_all(s, len, out_len);
+    char *o = malloc(len * 2 + 1);
+    size_t k = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char b = (unsigned char)s[i];
+        if (b == 0xC0 || b == 0xC1 || b >= 0xF5) {
+            o[k++] = (char)0xC3;
+            o[k++] = (char)(0x80 | (b & 0x3F));
+        } else {
+            o[k++] = (char)b;
+        }
+    }
+    *out_len = k;
+    return o;
+}
+
+static int contains(const int32_t *ids, size_t n, int32_t id) {
+    for (size_t i = 0; ids && i < n; i++)
+        if (ids[i] == id) return 1;
+    return 0;
+}
+
+static void check_builtin_deepseek(const tok_t *t) {
+    EXPECT(tok_bos(t) == 32013 && tok_eos(t) == 32021 && tok_add_bos(t) && !tok_normalizes(t),
+           "deepseek-coder bos/eos/add_bos/no normalization");
+    EXPECT(tok_special(t, "<|EOT|>") == 32021 && tok_is_special(t, 32021), "<|EOT|> is a control token");
+    size_t n;
+    int32_t *ids = encode(t, "sch\xc3\xb6n", 6, 0, &n);
+    EXPECT(contains(ids, n, 32011), "user-defined added token (\"\xc3\xb6\") matched even without parse_special");
+    free(ids);
+    const char *eot = "x<|EOT|>";
+    ids = encode(t, eot, strlen(eot), 0, &n);
+    EXPECT(ids && !contains(ids, n, 32021), "control token not matched without parse_special");
+    free(ids);
+    ids = encode(t, eot, strlen(eot), 1, &n);
+    EXPECT(ids && n >= 2 && ids[n - 1] == 32021, "control token matched with parse_special");
+    free(ids);
+}
+
 static void check_builtin(const tok_t *t) {
+    if (!tok_normalizes(t)) {
+        check_builtin_deepseek(t);
+        return;
+    }
     int32_t eos = tok_eos(t);
     EXPECT(tok_special(t, "<|im_end|>") == eos && eos == 151645, "eos is <|im_end|> (%d)", eos);
     EXPECT(tok_special(t, "<|endoftext|>") == 151643, "<|endoftext|> id");
@@ -161,10 +211,12 @@ static void check_corpus(const tok_t *t, const char *path) {
         int32_t *ids = encode(t, text, len, 1, &n);
         char *back = ids ? decode_all(t, ids, n, &dl) : NULL;
         char *ours_nfc = nfc_all(text, len, &ol);
-        /* Expected round trip: the NFC form of each non-special run, which is the text itself when already NFC. */
-        int is_chat = cat == 8;
-        int round = back && (is_chat ? dl == len && !memcmp(back, text, len)
-                                     : dl == ol && !memcmp(back, ours_nfc, ol));
+        /* Expected round trip: the text itself, or for normalizing tokenizers the NFC form of each non-special run. */
+        size_t el;
+        char *expect = expected_plain(t, text, len, &el);
+        int round = back && (cat == 8 ? dl == len && !memcmp(back, text, len)
+                                      : dl == el && !memcmp(back, expect, el));
+        free(expect);
         s->round_ok += round;
         if (nnfc != 0xFFFFFFFFu) {
             s->nfc_total++;
@@ -229,7 +281,7 @@ static void check_fuzz(const tok_t *t, int rounds) {
             size_t n, dl, ol;
             int32_t *ids = encode(t, s, len, special, &n);
             char *back = ids ? decode_all(t, ids, n, &dl) : NULL;
-            char *nfc = nfc_all(s, len, &ol);
+            char *nfc = expected_plain(t, s, len, &ol);
             /* With specials parsed, NFC applies between them; only check exact equality without. */
             if (!special) bad += !back || dl != ol || memcmp(back, nfc, ol);
             else bad += !ids;

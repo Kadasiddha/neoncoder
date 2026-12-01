@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-label="Tokens per second versus model size, neoncoder vs llama.cpp">
 <rect width="920" height="420" fill="#191919"/>
-<text x="20.0" y="26.0" fill="#efefef" font-size="15" font-weight="600" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">Tokens per second vs model size (log scales)</text>
+<text x="20.0" y="26.0" fill="#efefef" font-size="15" font-weight="600" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">Tokens per second vs model size, Qwen2.5-Coder (log scales)</text>
 <rect x="20" y="41" width="10" height="10" rx="2" fill="#338ced"/><text x="35.0" y="50.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">neoncoder</text><rect x="113" y="41" width="10" height="10" rx="2" fill="#e76624"/><text x="128.0" y="50.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">llama.cpp</text>
 <text x="20.0" y="86.0" fill="#efefef" font-size="13" font-weight="600" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">Prompt processing (pp512)</text>
 <line x1="70" x2="420" y1="330.0" y2="330.0" stroke="#333333" stroke-width="1"/>

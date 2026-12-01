@@ -8,11 +8,11 @@
 
 /*
  * Byte-level BPE tokenizer for GGUF files with tokenizer.ggml.model "gpt2"
- * and pre-tokenizer "qwen2". Matches the Hugging Face tokenizer: added
- * tokens are matched on the raw text, the rest is NFC-normalized, split by
- * the Qwen2 pre-tokenizer, byte-mapped and merged by rank. Invalid UTF-8 is
- * kept as raw bytes. The tokenizer copies what it needs, so the gguf_t may
- * be closed after tok_load.
+ * and pre-tokenizer "qwen2" or "deepseek-coder". Matches the Hugging Face
+ * tokenizer: added tokens are matched on the raw text, the rest is
+ * NFC-normalized (qwen2 only), split by the model's pre-tokenizer,
+ * byte-mapped and merged by rank. Invalid UTF-8 is kept as raw bytes. The
+ * tokenizer copies what it needs, so the gguf_t may be closed after tok_load.
  */
 typedef struct tok tok_t;
 
@@ -23,13 +23,18 @@ int32_t tok_n_vocab(const tok_t *t);
 /* -1 when the file does not define them. */
 int32_t tok_bos(const tok_t *t);
 int32_t tok_eos(const tok_t *t);
+/* 1 if prompts should start with tok_bos() (tokenizer.ggml.add_bos_token). */
+int tok_add_bos(const tok_t *t);
+/* 1 if encoding NFC-normalizes the text (qwen2), 0 if text is used as-is (deepseek-coder). */
+int tok_normalizes(const tok_t *t);
 /* Id of the added token (e.g. "<|im_end|>") with exactly this text, or -1. */
 int32_t tok_special(const tok_t *t, const char *text);
 int tok_is_special(const tok_t *t, int32_t id);
 
 /*
- * Encodes len bytes of text. With parse_special, added tokens in the text
- * become their ids; without, they are tokenized as plain text. Writes up to
+ * Encodes len bytes of text. User-defined added tokens always become their
+ * ids; control tokens (e.g. "<|im_end|>") only with parse_special, otherwise
+ * they are tokenized as plain text. Writes up to
  * max_out ids and returns the total count (call again with a bigger buffer
  * if it exceeds max_out), or SIZE_MAX if memory runs out.
  */

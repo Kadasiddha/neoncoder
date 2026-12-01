@@ -31,8 +31,8 @@ bench_model: $(KERNELS) $(HEADERS) bench/bench_model.c
 test_tokenizer: $(KERNELS) $(HEADERS) tests/test_tokenizer.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_tokenizer.c $(LDFLAGS)
 
-APP = src/sample.c src/json.c src/http.c src/server.c
-APP_H = src/sample.h src/json.h src/http.h src/server.h
+APP = src/sample.c src/json.c src/http.c src/server.c src/chat.c
+APP_H = src/sample.h src/json.h src/http.h src/server.h src/chat.h
 
 neoncoder: $(KERNELS) $(HEADERS) $(APP) $(APP_H) src/main.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) $(APP) src/main.c $(LDFLAGS)

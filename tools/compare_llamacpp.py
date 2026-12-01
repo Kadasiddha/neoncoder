@@ -23,7 +23,6 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 CHAT_PROMPTS = [
     "Write a C function that reverses a string in place.",
     "Explain what a mutex is in two sentences.",
@@ -123,6 +122,10 @@ def logit_stats(ref, x):
 
 def accuracy(a, M, tmp):
     ids = os.path.join(HERE, "verify", "ids.txt")
+    if a.accuracy_text:
+        p = run([os.path.join(ROOT, "neoncoder"), "-m", M, "-f", a.accuracy_text, "-n", "0", "--ids"])
+        ids = os.path.join(tmp, "acc_ids.txt")
+        open(ids, "w").write(re.search(r"prompt_ids(.*)", p.stderr).group(1))
     n = len(open(ids).read().split())
     fwd = os.path.join(tmp, "fwd_dump")
     srcs = [os.path.join(ROOT, p) for p in ("src/model.c", "src/gguf.c", "src/pool.c")]
@@ -155,16 +158,39 @@ def accuracy(a, M, tmp):
     return res
 
 
+def chat_template(M):
+    """The model's own chat template from the GGUF, rendered as Hugging Face renders it."""
+    from gguf import GGUFReader
+    from jinja2 import Environment
+    r = GGUFReader(M)
+
+    def s(k):
+        f = r.fields[k]
+        return bytes(f.parts[f.data[0]]).decode()
+
+    toks = r.fields["tokenizer.ggml.tokens"]
+
+    def tok(k):
+        f = r.fields[k]
+        return bytes(toks.parts[toks.data[int(f.parts[f.data[0]][0])]]).decode() if k in r.fields else ""
+
+    tmpl = Environment(trim_blocks=True, lstrip_blocks=True).from_string(s("tokenizer.chat_template"))
+    bos, eos = tok("tokenizer.ggml.bos_token_id"), tok("tokenizer.ggml.eos_token_id")
+    return lambda user: tmpl.render(messages=[{"role": "user", "content": user}], add_generation_prompt=True,
+                                    bos_token=bos, eos_token=eos)
+
+
 def greedy(a, M, tmp):
     cases = [("completion: def fibonacci(n):", "def fibonacci(n):", False)]
     cases += [(f"chat: {p}", p, True) for p in CHAT_PROMPTS]
+    render = chat_template(M)
     out = []
     for label, prompt, chat in cases:
-        text = (f"<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n"
-                f"<|im_start|>assistant\n") if chat else prompt
+        text = render(prompt) if chat else prompt
         path = os.path.join(tmp, "prompt.txt")
         open(path, "w").write(text)
-        lr = run([a.llama_ref, "-m", M, "--text", path, "--gen", str(a.gen), "--exact", "-t", str(a.threads)]).stdout
+        lr = run([a.llama_ref, "-m", M, "--text", path, "--gen", str(a.gen), "--exact", "-t", str(a.threads)]
+                 + ([] if chat else ["--add-special"])).stdout
         l_prompt = re.search(r"prompt_ids(.*)", lr).group(1).split()
         l_gen = re.search(r"gen_ids(.*)", lr).group(1).split()
         p = run([os.path.join(ROOT, "neoncoder"), "-m", M, "-p", prompt, "-n", str(a.gen), "--ids",
@@ -191,6 +217,7 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--accuracy-text", help="tokenize this text file for the accuracy check instead of tools/verify/ids.txt")
     ap.add_argument("--speed-only", action="store_true", help="update only the speed numbers of an existing entry")
     ap.add_argument("--out", default=os.path.join(ROOT, "docs", "benchmarks.json"))
     a = ap.parse_args()

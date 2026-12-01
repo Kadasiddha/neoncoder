@@ -8,7 +8,7 @@
 
 /* A 2-D weight matrix in GGUF layout: rows of `cols` elements (ne[0] = cols, ne[1] = rows). */
 typedef struct {
-    uint32_t type; /* GGUF_TYPE_Q4_0 or GGUF_TYPE_Q8_0 */
+    uint32_t type; /* GGUF_TYPE_Q4_0, GGUF_TYPE_Q8_0 or GGUF_TYPE_Q6_K */
     const void *data;
     int rows, cols;
 } nc_weight_t;
@@ -22,13 +22,16 @@ typedef struct {
 typedef struct {
     int n_layer, d_model, d_ff, n_head, n_head_kv, head_dim, n_vocab, n_ctx_train;
     float rope_base, norm_eps;
+    int rope_dims;         /* leading dims of each head that are rotated (<= head_dim) */
+    int rope_neox;         /* 1: pairs (i, i + rope_dims/2) as in qwen2; 0: adjacent pairs as in llama */
+    float rope_pos_scale;  /* positions are multiplied by this (1 / linear scaling factor) */
     nc_weight_t tok_embd, output; /* output aliases tok_embd when the model ties them */
     const float *output_norm;
     nc_layer_t *layers;
     gguf_t *gguf;
 } nc_model_t;
 
-/* Loads a qwen2-architecture GGUF; shapes and types are validated against the hyperparameters. */
+/* Loads a qwen2 or llama architecture GGUF; shapes and types are validated against the hyperparameters. */
 nc_model_t *nc_model_load(const char *path, char *err, size_t errlen);
 void nc_model_free(nc_model_t *m);
 

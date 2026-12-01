@@ -18,6 +18,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "chat.h"
 #include "http.h"
 #include "json.h"
 #include "model.h"
@@ -28,7 +29,6 @@
 #define MAX_STOPS 4
 #define READ_TIMEOUT_SEC 10
 #define REQUEST_DEADLINE_SEC 30
-#define DEFAULT_SYSTEM "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -46,7 +46,9 @@ typedef struct {
     char model_id[128];
     int32_t *cache; /* tokens whose K/V are in ctx, in order */
     int n_cache;
-    int32_t stop_ids[3];
+    int32_t stop_ids[8];
+    int n_stop;
+    chat_format_t fmt;
     unsigned long long req_counter;
     char *buf;
 } server_t;
@@ -212,48 +214,57 @@ static int parse_params(const json_t *body, params_t *p, char *err, size_t errle
     return 1;
 }
 
-/* Qwen2.5 chat format (ChatML), with the default system message when none is given. */
-static int render_chat(const json_t *messages, sb_t *out, char *err, size_t errlen) {
+/* Validates the messages and renders them in the model's chat format. */
+static int render_chat(chat_format_t fmt, const json_t *messages, sb_t *out, char *err, size_t errlen) {
     if (!messages || messages->type != JSON_ARRAY || messages->count == 0) {
         snprintf(err, errlen, "'messages' must be a non-empty array");
         return 0;
     }
-    for (size_t i = 0; i < messages->count; i++) {
+    size_t n = messages->count;
+    chat_msg_t *msgs = calloc(n, sizeof(chat_msg_t));
+    sb_t *bodies = calloc(n, sizeof(sb_t));
+    int ok = msgs && bodies;
+    if (!ok) snprintf(err, errlen, "out of memory");
+    for (size_t i = 0; ok && i < n; i++) {
         const json_t *msg = &messages->items[i];
         const json_t *role = json_get(msg, "role"), *content = json_get(msg, "content");
         if (!role || role->type != JSON_STRING) {
             snprintf(err, errlen, "messages[%zu].role must be a string", i);
-            return 0;
+            ok = 0;
+            break;
         }
         const char *r = role->str;
         if (!strcmp(r, "developer")) r = "system";
         if (strcmp(r, "system") && strcmp(r, "user") && strcmp(r, "assistant")) {
             snprintf(err, errlen, "messages[%zu].role '%.32s' is not supported (use system, user or assistant)", i, role->str);
-            return 0;
+            ok = 0;
+            break;
         }
-        if (i == 0 && strcmp(r, "system")) sb_puts(out, "<|im_start|>system\n" DEFAULT_SYSTEM "<|im_end|>\n");
-        sb_printf(out, "<|im_start|>%s\n", r);
         if (content && content->type == JSON_STRING) {
-            sb_put(out, content->str, content->len);
+            sb_put(&bodies[i], content->str, content->len);
         } else if (content && content->type == JSON_ARRAY) {
-            for (size_t k = 0; k < content->count; k++) {
+            for (size_t k = 0; k < content->count && ok; k++) {
                 const json_t *part = &content->items[k];
                 const json_t *type = json_get(part, "type"), *text = json_get(part, "text");
                 if (!type || type->type != JSON_STRING || strcmp(type->str, "text") || !text ||
                     text->type != JSON_STRING) {
                     snprintf(err, errlen, "messages[%zu].content: only text parts are supported", i);
-                    return 0;
+                    ok = 0;
+                } else {
+                    sb_put(&bodies[i], text->str, text->len);
                 }
-                sb_put(out, text->str, text->len);
             }
         } else if (!(content && content->type == JSON_NULL && !strcmp(r, "assistant"))) {
             snprintf(err, errlen, "messages[%zu].content must be a string or an array of text parts", i);
-            return 0;
+            ok = 0;
         }
-        sb_puts(out, "<|im_end|>\n");
+        if (ok) msgs[i] = (chat_msg_t){r, bodies[i].p ? bodies[i].p : "", bodies[i].len};
     }
-    sb_puts(out, "<|im_start|>assistant\n");
-    return 1;
+    if (ok) chat_render(fmt, msgs, (int)n, out);
+    for (size_t i = 0; bodies && i < n; i++) sb_free(&bodies[i]);
+    free(bodies);
+    free(msgs);
+    return ok;
 }
 
 /* ---- generation ---- */
@@ -317,7 +328,9 @@ static int generate(server_t *s, const int32_t *ids, int n_ids, const params_t *
             break;
         }
         int32_t id = nc_sample(s->sampler, nc_logits(s->ctx), p->temp, p->top_k, p->top_p);
-        if (id == s->stop_ids[0] || id == s->stop_ids[1] || id == s->stop_ids[2]) {
+        int is_stop = 0;
+        for (int k = 0; k < s->n_stop; k++) is_stop |= id == s->stop_ids[k];
+        if (is_stop) {
             res->finish = "stop";
             break;
         }
@@ -428,7 +441,7 @@ static void handle_generation(server_t *s, int fd, const json_t *body, int chat,
     }
     sb_t prompt = {0};
     if (chat) {
-        if (!render_chat(json_get(body, "messages"), &prompt, err, sizeof(err))) {
+        if (!render_chat(s->fmt, json_get(body, "messages"), &prompt, err, sizeof(err))) {
             send_error(fd, 400, err);
             sb_free(&prompt);
             return;
@@ -447,10 +460,13 @@ static void handle_generation(server_t *s, int fd, const json_t *body, int chat,
         sb_free(&prompt);
         return;
     }
-    /* Chat templates carry special tokens; raw completion prompts are plain text, like the CLI. */
-    size_t n = tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, NULL, 0);
+    /* Chat templates carry special tokens (and BOS); raw completion prompts are plain text, like the CLI. */
+    size_t bos = !chat && tok_add_bos(s->tok) && prompt.len ? 1 : 0;
+    size_t nt = tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, NULL, 0);
+    size_t n = nt == SIZE_MAX ? SIZE_MAX : nt + bos;
     int32_t *ids = n == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n ? n : 1));
-    if (!ids || tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, ids, n) != n) {
+    if (ids && bos) ids[0] = tok_bos(s->tok);
+    if (!ids || tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, ids + bos, nt) != nt) {
         send_error(fd, 500, "tokenization failed");
         free(ids);
         sb_free(&prompt);
@@ -731,9 +747,8 @@ int serve_main(int argc, char **argv) {
         return 1;
     }
     s.n_ctx = n_ctx;
-    s.stop_ids[0] = tok_eos(s.tok);
-    s.stop_ids[1] = tok_special(s.tok, "<|im_end|>");
-    s.stop_ids[2] = tok_special(s.tok, "<|endoftext|>");
+    s.n_stop = chat_stop_ids(s.tok, s.stop_ids, 8);
+    s.fmt = chat_format(s.m->gguf);
     gguf_str_t name;
     if (gguf_get_str(s.m->gguf, "general.name", &name) && name.len) {
         snprintf(s.model_id, sizeof(s.model_id), "%.*s", (int)(name.len < 100 ? name.len : 100), name.ptr);

@@ -1,4 +1,5 @@
-"""Independent float64 Qwen2 forward pass using gguf-py's weight decoding. Usage: ref.py model ids.txt out.npy"""
+"""Independent float64 forward pass (qwen2 / llama) using gguf-py's weight decoding.
+Usage: ref_forward.py model.gguf ids.txt out.npy"""
 import sys
 import numpy as np
 from gguf import GGUFReader
@@ -12,11 +13,26 @@ def meta(k):
     f = r.fields[k]
     return f.parts[f.data[0]].item() if len(f.data) == 1 else None
 
-L, d = meta("qwen2.block_count"), meta("qwen2.embedding_length")
-print(f"layers {L}, d_model {d}", flush=True)
-H, Hkv = meta("qwen2.attention.head_count"), meta("qwen2.attention.head_count_kv")
-eps, base = meta("qwen2.attention.layer_norm_rms_epsilon"), meta("qwen2.rope.freq_base")
+def text(k):
+    f = r.fields[k]
+    return bytes(f.parts[f.data[0]]).decode()
+
+A = text("general.architecture")
+assert A in ("qwen2", "llama"), A
+L, d = meta(f"{A}.block_count"), meta(f"{A}.embedding_length")
+H = meta(f"{A}.attention.head_count")
+Hkv = meta(f"{A}.attention.head_count_kv") if f"{A}.attention.head_count_kv" in r.fields else H
+eps = meta(f"{A}.attention.layer_norm_rms_epsilon")
+base = meta(f"{A}.rope.freq_base") if f"{A}.rope.freq_base" in r.fields else 10000.0
 hd = d // H
+rdims = meta(f"{A}.rope.dimension_count") if f"{A}.rope.dimension_count" in r.fields else hd
+scale = 1.0
+if f"{A}.rope.scaling.factor" in r.fields and text(f"{A}.rope.scaling.type") == "linear":
+    scale = 1.0 / meta(f"{A}.rope.scaling.factor")
+elif f"{A}.rope.scale_linear" in r.fields:
+    scale = 1.0 / meta(f"{A}.rope.scale_linear")
+neox = A == "qwen2"
+print(f"{A}: layers {L}, d_model {d}, rope {'neox' if neox else 'pairs'} over {rdims}/{hd} dims, pos scale {scale:g}", flush=True)
 
 def W(name):
     t = T[name]
@@ -26,16 +42,24 @@ def W(name):
 def rms(x, w):
     return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * w
 
-def rope(x, n_heads):  # x: [n, n_heads*hd], NEOX halves
+def rope(x, n_heads):  # x: [n, n_heads*hd]; rotates the first rdims of each head
     n = x.shape[0]
     x = x.reshape(n, n_heads, hd).copy()
-    half = hd // 2
-    inv = base ** (-2.0 * np.arange(half) / hd)
-    ang = np.arange(n)[:, None] * inv[None, :]
+    half = rdims // 2
+    inv = base ** (-2.0 * np.arange(half) / rdims)
+    ang = (np.arange(n) * scale)[:, None] * inv[None, :]
     c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
-    a, b = x[..., :half].copy(), x[..., half:].copy()
-    x[..., :half], x[..., half:] = a * c - b * s, a * s + b * c
+    if neox:  # pairs (i, i + rdims/2)
+        ia, ib = np.arange(half), np.arange(half) + half
+    else:  # pairs (2i, 2i + 1)
+        ia, ib = 2 * np.arange(half), 2 * np.arange(half) + 1
+    a, b = x[..., ia].copy(), x[..., ib].copy()
+    x[..., ia], x[..., ib] = a * c - b * s, a * s + b * c
     return x.reshape(n, n_heads * hd)
+
+
+def bias(name):
+    return W(name) if name in T else 0.0
 
 def W_rows(name, lo, hi):
     t = T[name]
@@ -47,9 +71,9 @@ mask = np.triu(np.full((n, n), -np.inf), 1)
 for l in range(L):
     p = f"blk.{l}."
     h = rms(x, W(p + "attn_norm.weight"))
-    q = h @ W(p + "attn_q.weight").T + W(p + "attn_q.bias")
-    k = h @ W(p + "attn_k.weight").T + W(p + "attn_k.bias")
-    v = h @ W(p + "attn_v.weight").T + W(p + "attn_v.bias")
+    q = h @ W(p + "attn_q.weight").T + bias(p + "attn_q.bias")
+    k = h @ W(p + "attn_k.weight").T + bias(p + "attn_k.bias")
+    v = h @ W(p + "attn_v.weight").T + bias(p + "attn_v.bias")
     q, k = rope(q, H), rope(k, Hkv)
     out = np.zeros((n, d))
     for hh in range(H):

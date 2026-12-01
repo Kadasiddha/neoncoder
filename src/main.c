@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "chat.h"
 #include "model.h"
 #include "sample.h"
 #include "server.h"
@@ -46,7 +47,7 @@ static void usage(const char *argv0) {
             "  -t N         threads (default: performance cores, or all cores)\n"
             "  -c N         context size (default 4096)\n"
             "  --chat       wrap the prompt in the model's chat format\n"
-            "  --system T   system message for --chat\n"
+            "  --system T   system message for --chat (default: the model's own)\n"
             "  --temp X     temperature; 0 = greedy (default 0)\n"
             "  --top-k N    sample from the N most likely tokens (default 40)\n"
             "  --top-p X    nucleus sampling threshold (default 0.95)\n"
@@ -83,7 +84,7 @@ int main(int argc, char **argv) {
     }
 
     const char *model_path = NULL, *prompt = NULL, *prompt_file = NULL;
-    const char *system_msg = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    const char *system_msg = NULL;
     int n_predict = 256, n_threads = 0, n_ctx = 4096, chat = 0, precise = 0, print_ids = 0;
     int top_k = 40;
     float temp = 0.0f, top_p = 0.95f;
@@ -152,30 +153,42 @@ int main(int argc, char **argv) {
     nc_sampler_seed(sampler, seed);
     t_load = now_sec() - t_load;
 
-    /* Chat format used by Qwen2.5 (ChatML); special tokens are parsed from the text. */
+    /* Chat prompts use the model's own format, which includes its BOS token as text; special tokens are parsed. */
+    sb_t chat_text = {0};
     char *text = prompt_buf;
     size_t text_len = prompt_len;
+    size_t bos = 0;
     if (chat) {
-#define CHATML "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%.*s<|im_end|>\n<|im_start|>assistant\n"
-        size_t cap = sizeof(CHATML) + strlen(system_msg) + prompt_len;
-        text = malloc(cap);
-        text_len = (size_t)snprintf(text, cap, CHATML, system_msg, (int)prompt_len, prompt_buf);
-#undef CHATML
+        chat_msg_t msgs[2];
+        int nm = 0;
+        if (system_msg) msgs[nm++] = (chat_msg_t){"system", system_msg, strlen(system_msg)};
+        msgs[nm++] = (chat_msg_t){"user", prompt_buf, prompt_len};
+        chat_render(chat_format(m->gguf), msgs, nm, &chat_text);
+        if (chat_text.oom) {
+            fprintf(stderr, "error: out of memory\n");
+            return 1;
+        }
+        text = chat_text.p;
+        text_len = chat_text.len;
+    } else {
+        bos = tok_add_bos(tok) ? 1 : 0;
     }
-    size_t n_prompt = tok_encode(tok, text, text_len, chat, NULL, 0);
+    size_t n_text = tok_encode(tok, text, text_len, chat, NULL, 0);
+    size_t n_prompt = n_text == SIZE_MAX ? SIZE_MAX : n_text + bos;
     int32_t *ids = n_prompt == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n_prompt + (size_t)n_predict + 1));
-    if (!ids || tok_encode(tok, text, text_len, chat, ids, n_prompt) != n_prompt) {
+    if (!ids || tok_encode(tok, text, text_len, chat, ids + bos, n_text) != n_text) {
         fprintf(stderr, "error: tokenization failed\n");
         return 1;
     }
+    if (bos) ids[0] = tok_bos(tok);
     if (n_prompt == 0 || n_prompt + (size_t)n_predict > (size_t)n_ctx) {
         fprintf(stderr, "error: prompt is %zu tokens; with -n %d it must fit in -c %d\n", n_prompt,
                 n_predict, n_ctx);
         return 1;
     }
 
-    int32_t eos = tok_eos(tok), im_end = tok_special(tok, "<|im_end|>"),
-            eot = tok_special(tok, "<|endoftext|>");
+    int32_t stop[8];
+    int n_stop = chat_stop_ids(tok, stop, 8);
     if (print_ids) {
         fprintf(stderr, "prompt_ids");
         for (size_t i = 0; i < n_prompt; i++) fprintf(stderr, " %d", ids[i]);
@@ -193,7 +206,9 @@ int main(int argc, char **argv) {
     double t1 = now_sec();
     for (; n_gen < n_predict; n_gen++) {
         int32_t id = nc_sample(sampler, nc_logits(ctx), temp, top_k, top_p);
-        if (id == eos || id == im_end || id == eot) break;
+        int is_stop = 0;
+        for (int k = 0; k < n_stop; k++) is_stop |= id == stop[k];
+        if (is_stop) break;
         if (print_ids) {
             printf("%d ", id);
         } else {
@@ -220,7 +235,7 @@ int main(int argc, char **argv) {
 
     nc_sampler_free(sampler);
     free(ids);
-    if (text != prompt_buf) free(text);
+    sb_free(&chat_text);
     free(prompt_buf);
     nc_ctx_free(ctx);
     tok_free(tok);

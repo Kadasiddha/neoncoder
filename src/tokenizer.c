@@ -33,7 +33,10 @@ typedef struct {
     int32_t id;
     uint32_t len;
     const char *text;
+    int control; /* control tokens are only matched when parsing special tokens */
 } added_t;
+
+enum { PRE_QWEN2, PRE_DEEPSEEK_CODER };
 
 struct tok {
     int32_t n_vocab;
@@ -47,6 +50,7 @@ struct tok {
     int n_added;
     uint8_t added_first[256];
     int32_t bos, eos;
+    int pre, add_bos;
 };
 
 __attribute__((format(printf, 3, 4)))
@@ -94,6 +98,8 @@ static int is_number(uint32_t cp) {
     if (cp < 0x80) return cp >= '0' && cp <= '9';
     return cp < RAW_BYTE_BASE && in_ranges(uc_number, COUNT(uc_number), cp);
 }
+
+static int is_punct(uint32_t cp) { return in_ranges(uc_punct, COUNT(uc_punct), cp); }
 
 static int is_space(uint32_t cp) {
     if (cp < 0x80) return cp == ' ' || (cp >= 0x09 && cp <= 0x0D);
@@ -477,34 +483,92 @@ static void bpe(const tok_t *t, const uint8_t *bytes, size_t nb, bpe_scratch_t *
     }
 }
 
+static int is_cjk(uint32_t cp) {
+    return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x0800 && cp <= 0x4E00) || (cp >= 0xAC00 && cp <= 0xD7FF);
+}
+
+/* Isolated split by "\s?CLASS+" inside [a, b): each match becomes its own piece. */
+static void cut_runs(const uint32_t *c, size_t a, size_t b, uint8_t *cut, int (*cls)(uint32_t), int space) {
+    for (size_t p = a; p < b;) {
+        size_t s = p;
+        if (space && is_space(c[p]) && p + 1 < b && cls(c[p + 1])) p++;
+        if (!cls(c[p])) {
+            p = s + 1;
+            continue;
+        }
+        while (p < b && cls(c[p])) p++;
+        cut[s] = cut[p] = 1;
+    }
+}
+
+/*
+ * DeepSeek-Coder pre-tokenizer: a sequence of isolated splits, each applied
+ * within the pieces of the previous one: [\r\n], \s?\p{L}+, \s?\p{P}+, a
+ * CJK/Hangul range run, then every numeric character on its own. Marks piece
+ * boundaries in cut[0..n].
+ */
+static void deepseek_cuts(const uint32_t *c, size_t n, uint8_t *cut) {
+    memset(cut, 0, n + 1);
+    cut[0] = cut[n] = 1;
+    for (int step = 0; step < 5; step++) {
+        for (size_t a = 0; a < n;) {
+            size_t b = a + 1;
+            while (!cut[b]) b++;
+            switch (step) {
+            case 0:
+                for (size_t p = a; p < b; p++)
+                    if (c[p] == '\r' || c[p] == '\n') cut[p] = cut[p + 1] = 1;
+                break;
+            case 1: cut_runs(c, a, b, cut, is_letter, 1); break;
+            case 2: cut_runs(c, a, b, cut, is_punct, 1); break;
+            case 3: cut_runs(c, a, b, cut, is_cjk, 0); break;
+            default:
+                for (size_t p = a; p < b; p++)
+                    if (is_number(c[p])) cut[p] = cut[p + 1] = 1;
+            }
+            a = b;
+        }
+    }
+}
+
 /* Tokenizes text with no added tokens in it. Returns 0 on allocation failure. */
 static int encode_plain(const tok_t *t, const uint8_t *text, size_t len, int32_t *out,
                         size_t max_out, size_t *count) {
     if (!len) return 1;
     uint32_t *cps = malloc(sizeof(uint32_t) * len * MAX_DECOMP);
     uint32_t *tmp = malloc(sizeof(uint32_t) * len * MAX_DECOMP);
+    uint8_t *cut = t->pre == PRE_DEEPSEEK_CODER ? malloc(len + 1) : NULL;
     bpe_scratch_t s = {0};
-    int ok = cps && tmp;
+    int ok = cps && tmp && (t->pre != PRE_DEEPSEEK_CODER || cut);
     if (ok) {
-        size_t n = nfc(cps, utf8_decode(text, len, cps), tmp);
+        size_t n = utf8_decode(text, len, cps);
+        /* Qwen2's tokenizer NFC-normalizes; DeepSeek-Coder's has no normalizer. */
+        if (t->pre == PRE_QWEN2) n = nfc(cps, n, tmp);
+        else deepseek_cuts(cps, n, cut);
         for (size_t i = 0; i < n && ok;) {
-            size_t k = pretoken_len(cps, n, i), nb = 0;
+            size_t k, nb = 0;
+            if (t->pre == PRE_QWEN2) {
+                k = pretoken_len(cps, n, i);
+            } else {
+                k = 1;
+                while (!cut[i + k]) k++;
+            }
             if (!(ok = scratch_reserve(&s, k * 4))) break;
             for (size_t j = i; j < i + k; j++) nb += utf8_encode(cps[j], s.bytes + nb);
             bpe(t, s.bytes, nb, &s, out, max_out, count);
             i += k;
         }
     }
-    free(cps); free(tmp);
+    free(cps); free(tmp); free(cut);
     free(s.id); free(s.prev); free(s.next); free(s.heap); free(s.bytes);
     return ok;
 }
 
-static const added_t *match_added(const tok_t *t, const uint8_t *p, size_t remaining) {
+static const added_t *match_added(const tok_t *t, const uint8_t *p, size_t remaining, int parse_special) {
     if (!t->added_first[p[0]]) return NULL;
     for (int i = 0; i < t->n_added; i++) {
         const added_t *a = &t->added[i];
-        if (a->len <= remaining && memcmp(p, a->text, a->len) == 0) return a;
+        if ((parse_special || !a->control) && a->len <= remaining && memcmp(p, a->text, a->len) == 0) return a;
     }
     return NULL;
 }
@@ -513,19 +577,18 @@ size_t tok_encode(const tok_t *t, const char *text, size_t len, int parse_specia
                   int32_t *out, size_t max_out) {
     const uint8_t *p = (const uint8_t *)text;
     size_t count = 0, start = 0;
-    if (parse_special) {
-        for (size_t i = 0; i < len;) {
-            const added_t *a = match_added(t, p + i, len - i);
-            if (!a) {
-                i++;
-                continue;
-            }
-            if (!encode_plain(t, p + start, i - start, out, max_out, &count)) return SIZE_MAX;
-            if (count < max_out) out[count] = a->id;
-            count++;
-            i += a->len;
-            start = i;
+    /* User-defined added tokens are always matched (as Hugging Face does); control tokens only on request. */
+    for (size_t i = 0; i < len;) {
+        const added_t *a = match_added(t, p + i, len - i, parse_special);
+        if (!a) {
+            i++;
+            continue;
         }
+        if (!encode_plain(t, p + start, i - start, out, max_out, &count)) return SIZE_MAX;
+        if (count < max_out) out[count] = a->id;
+        count++;
+        i += a->len;
+        start = i;
     }
     if (!encode_plain(t, p + start, len - start, out, max_out, &count)) return SIZE_MAX;
     return count;
@@ -602,8 +665,11 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
         return NULL;
     }
     gguf_str_t pre;
-    if (!gguf_get_str(g, "tokenizer.ggml.pre", &pre) || !gguf_str_eq(pre, "qwen2")) {
-        set_err(err, errlen, "unsupported pre-tokenizer (need \"qwen2\")");
+    int pre_kind;
+    if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "qwen2")) pre_kind = PRE_QWEN2;
+    else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) pre_kind = PRE_DEEPSEEK_CODER;
+    else {
+        set_err(err, errlen, "unsupported pre-tokenizer (supported: \"qwen2\", \"deepseek-coder\")");
         return NULL;
     }
     const gguf_kv_t *tk = gguf_find_kv(g, "tokenizer.ggml.tokens");
@@ -622,6 +688,11 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
     if (!t) goto oom;
     int32_t nv = (int32_t)tk->count;
     t->n_vocab = nv;
+    t->pre = pre_kind;
+    {
+        const gguf_kv_t *ab = gguf_find_kv(g, "tokenizer.ggml.add_bos_token");
+        t->add_bos = ab && ab->type == GGUF_VAL_BOOL && ab->data[0];
+    }
     t->off = malloc(sizeof(uint32_t) * (size_t)nv);
     t->len = malloc(sizeof(uint32_t) * (size_t)nv);
     t->type = malloc((size_t)nv);
@@ -677,6 +748,14 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
         uint8_t u[4];
         size_t k = utf8_encode(byte_cp[b], u);
         t->byte_id[b] = map_get(&map, (const char *)u, k);
+        /*
+         * DeepSeek-Coder has no normal token for bytes that never occur in valid
+         * UTF-8 (0xC0, 0xC1, 0xF5-0xFF) and instead lists their byte-mapped
+         * characters as user-defined added tokens; use those.
+         */
+        for (int32_t i = 0; t->byte_id[b] < 0 && i < nv; i++)
+            if (t->type[i] == TOKEN_USER_DEFINED && tk->strs[i].len == k && !memcmp(tk->strs[i].ptr, u, k))
+                t->byte_id[b] = i;
         if (t->byte_id[b] < 0) {
             set_err(err, errlen, "vocabulary lacks the token for byte 0x%02X", b);
             free(map.slot);
@@ -728,7 +807,7 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
     int k = 0;
     for (int32_t i = 0; i < nv; i++) {
         if ((t->type[i] != TOKEN_CONTROL && t->type[i] != TOKEN_USER_DEFINED) || !t->len[i]) continue;
-        t->added[k++] = (added_t){i, t->len[i], t->arena + t->off[i]};
+        t->added[k++] = (added_t){i, t->len[i], t->arena + t->off[i], t->type[i] == TOKEN_CONTROL};
         t->added_first[(uint8_t)t->arena[t->off[i]]] = 1;
     }
     t->n_added = k;
@@ -761,6 +840,8 @@ void tok_free(tok_t *t) {
 int32_t tok_n_vocab(const tok_t *t) { return t->n_vocab; }
 int32_t tok_bos(const tok_t *t) { return t->bos; }
 int32_t tok_eos(const tok_t *t) { return t->eos; }
+int tok_add_bos(const tok_t *t) { return t->add_bos && t->bos >= 0; }
+int tok_normalizes(const tok_t *t) { return t->pre == PRE_QWEN2; }
 
 int32_t tok_special(const tok_t *t, const char *text) {
     size_t n = strlen(text);

@@ -31,6 +31,7 @@ def cat(cp):
 
 letters = ranges(lambda cp: cat(cp)[0] == "L")
 numbers = ranges(lambda cp: cat(cp)[0] == "N")
+punct = ranges(lambda cp: cat(cp)[0] == "P")
 
 ccc_ranges = []
 for cp in range(MAX):
@@ -90,6 +91,7 @@ out = [
     "",
     emit("uc_letter[][2]", letters, "{0x%X, 0x%X},"),
     emit("uc_number[][2]", numbers, "{0x%X, 0x%X},"),
+    emit("uc_punct[][2]", punct, "{0x%X, 0x%X},"),
     emit("uc_space[][2]", WHITE_SPACE, "{0x%X, 0x%X},"),
     emit("uc_ccc[][3]", ccc_ranges, "{0x%X, 0x%X, %d},"),
     emit("uc_decomp[][3]", decomp, "{0x%X, 0x%X, 0x%X},"),

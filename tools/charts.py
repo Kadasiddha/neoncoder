@@ -96,7 +96,8 @@ def bar_chart(data, t):
                 out.append(f'<path d="{bar_path(bx, y0, bw, h)}" fill="{t["series"][e]}"><title>'
                            f'{m["name"]} {dict(ENGINES)[e]}: {fmt(v)} tok/s</title></path>')
                 out.append(text(bx + bw / 2, y0 - h - 5, fmt(v), t["text"], 10, "middle"))
-            out.append(text(cx, y0 + 16, m["name"].replace("Qwen2.5-Coder-", ""), t["muted"], 11, "middle"))
+            label = m["name"].replace("Qwen2.5-Coder-", "").replace("DeepSeek-Coder-", "DS ").split(" (")[0]
+            out.append(text(cx, y0 + 16, label, t["muted"], 11, "middle"))
         out.append(f'<line x1="{x0}" x2="{x1}" y1="{y0}" y2="{y0}" stroke="{t["muted"]}" stroke-width="1"/>')
     out.append(text(20, H - 14, data["machine"], t["muted"], 11))
     out.append("</svg>")
@@ -104,7 +105,9 @@ def bar_chart(data, t):
 
 
 def line_chart(data, t):
-    models = data["models"]
+    # One model family only: sizes of different families aren't comparable on one line.
+    family = data["models"][0]["name"].split("-")[0]
+    models = [m for m in data["models"] if m["name"].startswith(family)]
     pw, ph, gap = 420, 300, 40
     W, H = 2 * pw + gap + 40, ph + 120
     sizes = [m["params_b"] for m in models]
@@ -113,7 +116,7 @@ def line_chart(data, t):
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
            f'aria-label="Tokens per second versus model size, neoncoder vs llama.cpp">',
            f'<rect width="{W}" height="{H}" fill="{t["surface"]}"/>',
-           text(20, 26, "Tokens per second vs model size (log scales)", t["text"], 15, weight=600),
+           text(20, 26, "Tokens per second vs model size, Qwen2.5-Coder (log scales)", t["text"], 15, weight=600),
            legend(t, 20, 50)]
     for p, (metric, title) in enumerate(METRICS):
         ox = 20 + p * (pw + gap)

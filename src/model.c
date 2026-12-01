@@ -100,28 +100,58 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
     m->gguf = g;
 
     gguf_str_t arch_s = {NULL, 0};
-    if (!gguf_get_str(g, "general.architecture", &arch_s) || !gguf_str_eq(arch_s, "qwen2")) {
-        set_err(err, errlen, "unsupported architecture '%.*s' (only qwen2 for now)",
+    const char *arch = NULL;
+    if (gguf_get_str(g, "general.architecture", &arch_s)) {
+        if (gguf_str_eq(arch_s, "qwen2")) arch = "qwen2";
+        else if (gguf_str_eq(arch_s, "llama")) arch = "llama";
+    }
+    if (!arch) {
+        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, llama)",
                 arch_s.ptr ? (int)(arch_s.len > 64 ? 64 : arch_s.len) : 0, arch_s.ptr ? arch_s.ptr : "");
         goto fail;
     }
-    const char *arch = "qwen2";
+    m->rope_neox = arch[0] == 'q';
     if (!get_int(g, arch, "block_count", &m->n_layer) ||
         !get_int(g, arch, "embedding_length", &m->d_model) ||
         !get_int(g, arch, "feed_forward_length", &m->d_ff) ||
         !get_int(g, arch, "attention.head_count", &m->n_head) ||
         !get_int(g, arch, "context_length", &m->n_ctx_train) ||
         !get_float(g, arch, "attention.layer_norm_rms_epsilon", &m->norm_eps)) {
-        set_err(err, errlen, "missing or invalid qwen2 hyperparameters");
+        set_err(err, errlen, "missing or invalid %s hyperparameters", arch);
         goto fail;
     }
     if (!get_int(g, arch, "attention.head_count_kv", &m->n_head_kv)) m->n_head_kv = m->n_head;
     if (!get_float(g, arch, "rope.freq_base", &m->rope_base)) m->rope_base = 10000.0f;
+    m->rope_pos_scale = 1.0f;
+    {
+        char key[96];
+        gguf_str_t st = {NULL, 0};
+        float factor = 0.0f;
+        snprintf(key, sizeof(key), "%s.rope.scaling.type", arch);
+        int has_type = gguf_get_str(g, key, &st);
+        if (has_type && !gguf_str_eq(st, "linear") && !gguf_str_eq(st, "none")) {
+            set_err(err, errlen, "unsupported rope scaling '%.*s' (only linear)", (int)(st.len > 32 ? 32 : st.len), st.ptr);
+            goto fail;
+        }
+        if ((has_type && gguf_str_eq(st, "linear") && get_float(g, arch, "rope.scaling.factor", &factor)) ||
+            get_float(g, arch, "rope.scale_linear", &factor)) {
+            if (!(factor > 0.0f)) {
+                set_err(err, errlen, "invalid rope scaling factor");
+                goto fail;
+            }
+            m->rope_pos_scale = 1.0f / factor;
+        }
+    }
     if (m->d_model % m->n_head || m->n_head % m->n_head_kv || m->n_head / m->n_head_kv > 64) {
         set_err(err, errlen, "inconsistent or unsupported head counts");
         goto fail;
     }
     m->head_dim = m->d_model / m->n_head;
+    if (!get_int(g, arch, "rope.dimension_count", &m->rope_dims)) m->rope_dims = m->head_dim;
+    if (m->rope_dims > m->head_dim || m->rope_dims % 8) {
+        set_err(err, errlen, "unsupported rope dimension count %d (head_dim %d)", m->rope_dims, m->head_dim);
+        goto fail;
+    }
     if (m->head_dim % 16 || m->head_dim > MAX_HEAD_DIM || m->d_model % 32 || m->d_ff % 32) {
         set_err(err, errlen, "unsupported dimensions (head_dim %d, d_model %d, d_ff %d)",
                 m->head_dim, m->d_model, m->d_ff);
@@ -256,11 +286,11 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
         nc_ctx_free(c);
         return NULL;
     }
-    int half = m->head_dim / 2;
+    int half = m->rope_dims / 2;
     for (int i = 0; i < half; i++) {
-        float inv_freq = (float)pow((double)m->rope_base, -2.0 * i / m->head_dim);
+        float inv_freq = (float)pow((double)m->rope_base, -2.0 * i / m->rope_dims);
         for (int pos = 0; pos < n_ctx; pos++) {
-            float theta = (float)pos * inv_freq;
+            float theta = (float)pos * m->rope_pos_scale * inv_freq;
             c->rope_cos[(size_t)pos * half + i] = cosf(theta);
             c->rope_sin[(size_t)pos * half + i] = sinf(theta);
         }
@@ -358,17 +388,32 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
     else q8q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
 }
 
-/* NEOX-style rotary embedding (Qwen2): pairs (i, i + head_dim/2) rotate by pos * inv_freq[i]. */
+/*
+ * Rotary embedding over the first rope_dims values of each head, rotating by
+ * pos * inv_freq[i]. NEOX (qwen2) pairs value i with i + rope_dims/2; the
+ * original style (llama) pairs 2i with 2i+1. Values past rope_dims are untouched.
+ */
 static void rope(const nc_ctx_t *c, float *v, int n_heads, int pos) {
-    int hd = c->m->head_dim, half = hd / 2;
+    int hd = c->m->head_dim, half = c->m->rope_dims / 2;
     const float *cs = c->rope_cos + (size_t)pos * half, *sn = c->rope_sin + (size_t)pos * half;
     for (int h = 0; h < n_heads; h++) {
         float *p = v + h * hd;
-        for (int i = 0; i < half; i += 4) {
-            float32x4_t a = vld1q_f32(p + i), b = vld1q_f32(p + half + i);
-            float32x4_t c4 = vld1q_f32(cs + i), s4 = vld1q_f32(sn + i);
-            vst1q_f32(p + i, vfmsq_f32(vmulq_f32(a, c4), b, s4));
-            vst1q_f32(p + half + i, vfmaq_f32(vmulq_f32(a, s4), b, c4));
+        if (c->m->rope_neox) {
+            for (int i = 0; i < half; i += 4) {
+                float32x4_t a = vld1q_f32(p + i), b = vld1q_f32(p + half + i);
+                float32x4_t c4 = vld1q_f32(cs + i), s4 = vld1q_f32(sn + i);
+                vst1q_f32(p + i, vfmsq_f32(vmulq_f32(a, c4), b, s4));
+                vst1q_f32(p + half + i, vfmaq_f32(vmulq_f32(a, s4), b, c4));
+            }
+        } else {
+            for (int i = 0; i < half; i += 4) {
+                float32x4x2_t ab = vld2q_f32(p + 2 * i);
+                float32x4_t c4 = vld1q_f32(cs + i), s4 = vld1q_f32(sn + i);
+                float32x4x2_t r;
+                r.val[0] = vfmsq_f32(vmulq_f32(ab.val[0], c4), ab.val[1], s4);
+                r.val[1] = vfmaq_f32(vmulq_f32(ab.val[0], s4), ab.val[1], c4);
+                vst2q_f32(p + 2 * i, r);
+            }
         }
     }
 }
