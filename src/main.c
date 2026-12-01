@@ -10,7 +10,7 @@
 #include "server.h"
 #include "tokenizer.h"
 
-#define NEONCODER_VERSION "0.9.0"
+#define NEONCODER_VERSION "1.0.0"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -52,7 +52,7 @@ static void usage(const char *argv0) {
             "  --top-p X    nucleus sampling threshold (default 0.95)\n"
             "  --seed N     RNG seed (default 42)\n"
             "  --precise    fp32 activations in every matmul (slower, more exact)\n"
-            "  --ids        print generated token ids instead of text\n",
+            "  --ids        print generated token ids instead of text (prompt ids go to stderr)\n",
             argv0, argv0, argv0);
 }
 
@@ -176,6 +176,11 @@ int main(int argc, char **argv) {
 
     int32_t eos = tok_eos(tok), im_end = tok_special(tok, "<|im_end|>"),
             eot = tok_special(tok, "<|endoftext|>");
+    if (print_ids) {
+        fprintf(stderr, "prompt_ids");
+        for (size_t i = 0; i < n_prompt; i++) fprintf(stderr, " %d", ids[i]);
+        fprintf(stderr, "\n");
+    }
 
     double t0 = now_sec();
     if (nc_eval(ctx, ids, (int)n_prompt, 0)) {

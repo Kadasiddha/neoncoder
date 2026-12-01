@@ -25,7 +25,7 @@ def nice_max(v):
     if v <= 0:
         return 1
     e = 10 ** math.floor(math.log10(v))
-    for m in (1, 2, 2.5, 5, 10):
+    for m in (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10):
         if m * e >= v:
             return m * e
     return 10 * e
@@ -113,20 +113,37 @@ def line_chart(data, t):
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
            f'aria-label="Tokens per second versus model size, neoncoder vs llama.cpp">',
            f'<rect width="{W}" height="{H}" fill="{t["surface"]}"/>',
-           text(20, 26, "Tokens per second vs model size (log scale on size)", t["text"], 15, weight=600),
+           text(20, 26, "Tokens per second vs model size (log scales)", t["text"], 15, weight=600),
            legend(t, 20, 50)]
     for p, (metric, title) in enumerate(METRICS):
         ox = 20 + p * (pw + gap)
         x0, x1, y0, top = ox + 50, ox + pw - 70, 70 + ph - 40, 100
-        vmax = nice_max(max(m[e][metric] for m in models for e, _ in ENGINES) * 1.08)
+        vals = [m[e][metric] for m in models for e, _ in ENGINES]
+        ylo = 10 ** math.floor(math.log10(min(vals)))
+        dec_hi = 10 ** math.floor(math.log10(max(vals)))
+        yhi = next(dec_hi * k for k in (1, 2, 5, 10) if dec_hi * k >= max(vals))
+        lspan = math.log10(yhi) - math.log10(ylo)
+
+        def ypos(v):
+            return y0 - (y0 - top) * (math.log10(v) - math.log10(ylo)) / lspan
+
         out.append(text(ox, 86, title, t["text"], 13, weight=600))
-        out += axis_grid(t, x0, x1 + 50, y0, top, vmax)
+        dec = ylo
+        while dec <= yhi:
+            for mul in (1, 2, 5):
+                v = dec * mul
+                if v > yhi:
+                    break
+                y = ypos(v)
+                out.append(f'<line x1="{x0}" x2="{x1 + 50}" y1="{y:.1f}" y2="{y:.1f}" stroke="{t["grid"]}" stroke-width="1"/>')
+                out.append(text(x0 - 8, y + 4, fmt(v), t["muted"], 11, "end"))
+            dec *= 10
         xs = [x0 + 10 + (x1 - x0 - 20) * (math.log10(s) - lo) / span for s in sizes]
         for m, x in zip(models, xs):
             out.append(text(x, y0 + 16, f'{m["params_b"]:g}B', t["muted"], 11, "middle"))
         ends = []
         for e, label in ENGINES:
-            pts = [(x, y0 - (y0 - top) * m[e][metric] / vmax) for m, x in zip(models, xs)]
+            pts = [(x, ypos(m[e][metric])) for m, x in zip(models, xs)]
             d = " ".join(f'{"M" if i == 0 else "L"}{x:.1f},{y:.1f}' for i, (x, y) in enumerate(pts))
             col = t["series"][e]
             out.append(f'<path d="{d}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round"/>')

@@ -39,10 +39,12 @@ not a toy, so any performance claim here is checkable against public numbers.
 
 ## Status
 
-**v0.9 — generates text, verified against llama.cpp.** Kernels, thread
-pool, GGUF loader, Qwen2 forward pass, tokenizer and the command-line
-generator work and are checked against independent references (see
-[Testing](#testing)). What's left for v1 is the 7B speed benchmark.
+**v1 — runs Qwen2.5-Coder (0.5B-7B) end to end, measured against
+llama.cpp.** Kernels, thread pool, GGUF loader, Qwen2 forward pass,
+tokenizer, CLI and the local API server work and are checked against
+independent references (see [Testing](#testing) and
+[neoncoder vs llama.cpp](#neoncoder-vs-llamacpp)). Next: more architectures
+(LLaMA, then GLM-4).
 
 - [x] Quantized kernels, NEON with plain-C references, multi-threaded:
       Q4_0, Q8_0 and Q6_K weights, each with fp32 or int8 activations
@@ -68,8 +70,8 @@ generator work and are checked against independent references (see
 - [x] Output compared with llama.cpp on the same model and tokens:
       identical next-token choices and matching greedy text (see
       [Against llama.cpp](#against-llamacpp))
-- [ ] Speed benchmark vs. llama.cpp on Qwen2.5-Coder-7B (needs ~4.4 GB of
-      free RAM for a fair run)
+- [x] Speed, memory and accuracy compared with llama.cpp on Qwen2.5-Coder
+      0.5B, 1.5B, 3B and 7B (see [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp))
 - [ ] More architectures, one at a time: LLaMA (DeepSeek-Coder and other
       llama-family models), then GLM-4-9B (partial-rotary attention, extra
       norms; license to be checked on the model card). Each gets the same
@@ -80,6 +82,69 @@ generator work and are checked against independent references (see
       the OpenAI API (Aider, Continue, OpenAI SDKs, Claude Code via a proxy
       such as FCC) can use neoncoder as a local backend
 - [ ] Linux performance on real hardware (Raspberry Pi / Graviton)
+
+## neoncoder vs llama.cpp
+
+> **Test machine:** MacBook Air (M1, 2020; MacBookAir10,1), 16 GB memory,
+> 512 GB SSD, macOS 27.2.1, on AC power. Both engines use 4 threads (the
+> M1's performance cores). Other machines will give different numbers.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tokens_per_model_dark.svg">
+  <img alt="Bar chart: tokens per second for prompt processing and generation, neoncoder vs llama.cpp, Qwen2.5-Coder 0.5B to 7B" src="docs/images/tokens_per_model_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tokens_vs_size_dark.svg">
+  <img alt="Line chart: tokens per second versus model size, neoncoder vs llama.cpp" src="docs/images/tokens_vs_size_light.svg">
+</picture>
+
+**Speed, load time and memory** (Qwen's official Q4_0 GGUF files; percentages are neoncoder as a share of llama.cpp):
+
+| Model (Q4_0) | File | Prompt pp512, tok/s<br>neoncoder / llama.cpp | Generation tg128, tok/s<br>neoncoder / llama.cpp | Load time<br>neoncoder / llama.cpp | Peak memory<br>neoncoder / llama.cpp |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-0.5B | 0.43 GB | 499 / 953 (52%) | 132.2 / 151.8 (87%) | 0.03 s / 0.29 s | 0.38 GB / 0.83 GB |
+| Qwen2.5-Coder-1.5B | 1.07 GB | 164 / 295 (56%) | 51.0 / 58.8 (87%) | 0.03 s / 0.46 s | 0.96 GB / 2.05 GB |
+| Qwen2.5-Coder-3B | 2.00 GB | 74 / 145 (51%) | 26.6 / 30.3 (88%) | 0.05 s / 0.87 s | 1.85 GB / 3.87 GB |
+| Qwen2.5-Coder-7B | 4.43 GB | 28 / 66 (42%) | 12.9 / 13.8 (94%) | 0.05 s / 3.16 s | 4.15 GB / 8.26 GB |
+
+**Accuracy** — logits for a 34-token code prompt compared with an exact
+float64 computation of the same quantized model ("error" is relative RMS
+error of the logits, "KL" is KL divergence, "top-1" is how often the most
+likely next token matches exact math); and greedy generation compared token
+by token on 5 prompts (both engines tokenized every prompt identically):
+
+| Model | neoncoder default: error / KL mean / top-1 | neoncoder `--precise`: error / KL mean | llama.cpp default: error / KL mean / top-1 | llama.cpp exact: error / KL mean | Same next token as llama.cpp | Greedy text identical to llama.cpp |
+|---|---|---|---|---|---|---|
+| Qwen2.5-Coder-0.5B | 1.9% / 1.5e-03 / 100% | 0.00009% / 5e-12 | 2.1% / 2.8e-03 / 100% | 1.6% / 1.3e-03 | 100% | 3 of 5 prompts fully; 341 of 546 tokens |
+| Qwen2.5-Coder-1.5B | 1.3% / 1.2e-03 / 100% | 0.00007% / 5e-12 | 1.6% / 6.8e-04 / 100% | 1.6% / 1.1e-03 | 100% | 4 of 5 prompts fully; 393 of 494 tokens |
+| Qwen2.5-Coder-3B | 3.3% / 2.1e-03 / 100% | 0.00010% / 3e-12 | 3.3% / 1.7e-03 / 97% | 3.3% / 1.9e-03 | 97% | 3 of 5 prompts fully; 419 of 495 tokens |
+| Qwen2.5-Coder-7B | 1.1% / 8.7e-05 / 100% | 0.00006% / 9e-13 | 1.6% / 2.2e-04 / 100% | 1.6% / 1.8e-04 | 100% | 3 of 5 prompts fully; 361 of 507 tokens |
+
+
+**What this shows**
+
+- **Generation speed is close:** 87-94% of llama.cpp, and closest on the 7B
+  model, the main target.
+- **Prompt processing is about half as fast** (42-56%). This is the main
+  remaining gap: llama.cpp's batched matrix kernels are more heavily tuned.
+- **Startup and memory:** neoncoder memory-maps the weights and uses them in
+  place, so it loads in ~0.05 s and uses about half the memory (on the 7B:
+  0.05 s vs 3.2 s, 4.2 GB vs 8.3 GB peak).
+- **Accuracy is on par, and `--precise` is far closer:** the default int8
+  mode is as close to exact math as llama.cpp's default (lower KL divergence
+  on the 0.5B and 7B, slightly higher on the 1.5B and 3B, and the same top-1
+  choices or better), and `--precise` is ~10,000x closer than either. Where greedy text
+  diverges, it is at near-ties between two tokens (logit gaps of ~0.03-0.06
+  out of ~19 in the cases checked), where rounding decides.
+
+**How it was measured:** `tools/compare_llamacpp.py` (speed via
+`bench_model` and `llama-bench`, pp512 / tg128; llama.cpp b12845, CPU
+backend, default settings for speed and accuracy, plus `--no-fa`/fp32-KV
+"exact" settings for accuracy). The two engines were alternated 3-6 times
+per model and each engine's best run is reported, because background
+activity on a laptop only ever slows a run down. Raw numbers, including
+every run, are in [`docs/benchmarks.json`](docs/benchmarks.json).
 
 ## Testing
 
@@ -137,36 +202,8 @@ size for the rarely used Q8_1 type.
 
 ### Against llama.cpp
 
-llama.cpp (tag b12845, CPU backend, built from source) was run on the same
-Qwen2.5-Coder-0.5B Q4_0 file and the same token ids. It is an independent
-implementation of the architecture, so agreement here also confirms the
-float64 reference itself.
-
-Logits over a 34-token code prompt, each engine against exact float64 math:
-
-| Engine | rel. RMS error | KL divergence (mean / max) | top-1 token |
-|---|---|---|---|
-| neoncoder `--precise` | 0.00008% | 4e-12 / 1e-11 | 100% |
-| llama.cpp, exact settings (`--no-fa`, fp32 KV cache) | 1.6% | 1.3e-3 / 1.5e-2 | 100% |
-| neoncoder default (int8 activations) | 1.9% | 1.4e-3 / 9.9e-3 | 100% |
-| llama.cpp, default settings | 2.1% | 2.8e-3 / 2.3e-2 | 100% |
-
-Greedy generation, token by token (128 tokens max, same prompt tokens —
-our tokenizer and llama.cpp's produced identical prompt ids in every case):
-
-| Prompt | neoncoder default | neoncoder `--precise` |
-|---|---|---|
-| `def fibonacci(n):` (completion) | identical, 128/128 | identical, 128/128 |
-| chat: reverse a string in C | identical, 128/128 | first 22 identical |
-| chat: what is a mutex | identical to end of answer | identical to end of answer |
-| chat: Python prime check | first 108 identical | identical, 128/128 |
-| chat: bash line count | identical, 128/128 | first 29 identical |
-
-Every divergence was checked against the float64 reference: each happens
-where the two candidate tokens' logits are within 0.03-0.06 of each other
-(out of ~19), so rounding decides. In both `--precise` divergences
-neoncoder picked the token exact math prefers; in the int8 one, llama.cpp
-did.
+See [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp) above for speed,
+memory, accuracy and greedy-output comparisons on four model sizes.
 
 ### Kernel speed
 
