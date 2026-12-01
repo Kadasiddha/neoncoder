@@ -11,6 +11,7 @@ typedef struct {
     uint32_t type; /* GGUF_TYPE_Q4_0, Q4_1, Q8_0 or Q6_K */
     const void *data;
     int rows, cols;
+    void *packed; /* Q4_0 repacked for the int8 kernels (see kernels/q4x4.h), or NULL */
 } nc_weight_t;
 
 typedef struct {
@@ -42,6 +43,8 @@ typedef struct nc_ctx nc_ctx_t;
 /*
  * Inference state: KV cache for n_ctx positions, scratch buffers, worker pool.
  * precise = 1 keeps activations in fp32 for every matmul (slower, no int8 rounding).
+ * The first int8 context repacks the model's Q4_0 matrices in place of their
+ * file pages, so contexts must not be created concurrently on one model.
  */
 nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,
                         size_t errlen);

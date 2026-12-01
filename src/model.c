@@ -5,10 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "kernels/q4_matmul.h"
 #include "kernels/q4q8.h"
 #include "kernels/q41.h"
+#include "kernels/q4x4.h"
 #include "kernels/q6k.h"
 #include "kernels/q8q8.h"
 #include "model.h"
@@ -86,7 +89,7 @@ static int want_matrix(const gguf_t *g, const char *name, int cols, int rows, nc
                 name, gguf_type_name(t->type));
         return 0;
     }
-    *w = (nc_weight_t){t->type, t->data, rows, cols};
+    *w = (nc_weight_t){t->type, t->data, rows, cols, NULL};
     return 1;
 }
 
@@ -224,8 +227,16 @@ fail:
     return NULL;
 }
 
+static nc_weight_t *model_weights(nc_model_t *m, int i) {
+    nc_layer_t *L = &m->layers[i / 7];
+    nc_weight_t *w[7] = {&L->wq, &L->wk, &L->wv, &L->wo, &L->w_gate, &L->w_up, &L->w_down};
+    return w[i % 7];
+}
+
 void nc_model_free(nc_model_t *m) {
     if (!m) return;
+    for (int i = 0; m->layers && i < 7 * m->n_layer; i++) free(model_weights(m, i)->packed);
+    if (m->output.packed && m->output.data != m->tok_embd.data) free(m->output.packed);
     free(m->layers);
     gguf_close(m->gguf);
     free(m);
@@ -249,6 +260,46 @@ struct nc_ctx {
     float *logits;
     int logits_rows;
 };
+
+typedef struct {
+    const nc_weight_t *w;
+    atomic_int next;
+} repack_job_t;
+
+/* Repacks row groups in chunks so all pool threads share the copy. */
+static void repack_worker(void *arg, int ith, int nth) {
+    (void)ith;
+    (void)nth;
+    repack_job_t *j = arg;
+    const int chunk = 256;
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (r0 >= j->w->rows) return;
+        int r1 = r0 + chunk < j->w->rows ? r0 + chunk : j->w->rows;
+        if (j->w->type == GGUF_TYPE_Q4_0) q4x4_repack(j->w->data, j->w->rows, j->w->cols, j->w->packed, r0, r1);
+        else q8x4_repack(j->w->data, j->w->rows, j->w->cols, j->w->packed, r0, r1);
+    }
+}
+
+/*
+ * Gives Q4_0 matrices a 4-row interleaved copy for the int8 kernels and lets
+ * the kernel drop the original file pages (they reload on demand if the fp32
+ * path needs them). Returns 0 on allocation failure.
+ */
+static int pack_weight(nc_weight_t *w, q4_pool_t *pool) {
+    if (w->packed || (w->type != GGUF_TYPE_Q4_0 && w->type != GGUF_TYPE_Q8_0) || w->rows % 4) return 1;
+    w->packed = malloc(w->type == GGUF_TYPE_Q4_0 ? q4x4_bytes(w->rows, w->cols) : q8x4_bytes(w->rows, w->cols));
+    if (!w->packed) return 0;
+    repack_job_t job = {w, 0};
+    atomic_init(&job.next, 0);
+    q4_pool_run(pool, repack_worker, &job);
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t a = ((uintptr_t)w->data + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+    size_t block = w->type == GGUF_TYPE_Q4_0 ? sizeof(q4_block_t) : sizeof(q8_0_block_t);
+    uintptr_t e = ((uintptr_t)w->data + block * (size_t)w->rows * (size_t)(w->cols / 32)) & ~((uintptr_t)page - 1);
+    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);
+    return 1;
+}
 
 nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,
                         size_t errlen) {
@@ -304,6 +355,17 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
             float theta = (float)pos * m->rope_pos_scale * inv_freq;
             c->rope_cos[(size_t)pos * half + i] = cosf(theta);
             c->rope_sin[(size_t)pos * half + i] = sinf(theta);
+        }
+    }
+    if (!precise) {
+        nc_model_t *mm = (nc_model_t *)m;
+        int ok = 1;
+        for (int i = 0; ok && i < 7 * m->n_layer; i++) ok = pack_weight(model_weights(mm, i), c->pool);
+        if (ok && m->output.data != m->tok_embd.data) ok = pack_weight(&mm->output, c->pool);
+        if (!ok) {
+            set_err(err, errlen, "out of memory repacking weights");
+            nc_ctx_free(c);
+            return NULL;
         }
     }
     return c;
@@ -382,6 +444,24 @@ static void embed_row(const nc_weight_t *w, int row, float *out) {
     }
 }
 
+/* Repacked matrices of one type sharing the quantized input in c->xq, in one pool dispatch. */
+static void packed_multi(nc_ctx_t *c, int k, const nc_weight_t *const *w, float *const *y, int n) {
+    const void *p[4];
+    int rows[4];
+    for (int i = 0; i < k; i++) {
+        p[i] = w[i]->packed;
+        rows[i] = w[i]->rows;
+    }
+    if (w[0]->type == GGUF_TYPE_Q4_0)
+        q4x4q8_matmul_multi(k, (const q4x4_block_t *const *)p, rows, w[0]->cols, c->xq, n, y, c->pool);
+    else
+        q8x4q8_matmul_multi(k, (const q8x4_block_t *const *)p, rows, w[0]->cols, c->xq, n, y, c->pool);
+}
+
+static int same_packed(const nc_weight_t *a, const nc_weight_t *b) {
+    return a->packed && b->packed && a->type == b->type;
+}
+
 /*
  * y = W x for n tokens. In int8 mode x is quantized into c->xq first, unless
  * `quantized` says it already holds x (Q/K/V share one quantized input).
@@ -395,7 +475,8 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
         return;
     }
     if (!quantized) q8_quantize_neon(x, n, w->cols, c->xq);
-    if (w->type == GGUF_TYPE_Q4_0) q4q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
+    if (w->packed) packed_multi(c, 1, &w, &y, n);
+    else if (w->type == GGUF_TYPE_Q4_0) q4q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q6_K) q6k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q4_1) q41q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else q8q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
@@ -734,9 +815,16 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
     for (int l = 0; l < m->n_layer; l++) {
         const nc_layer_t *L = &m->layers[l];
         for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->x + (size_t)t * d, L->attn_norm, d, m->norm_eps);
-        matmul(c, &L->wq, c->h, n, c->q, 0);
-        matmul(c, &L->wk, c->h, n, c->k, 1);
-        matmul(c, &L->wv, c->h, n, c->v, 1);
+        if (!c->precise && same_packed(&L->wq, &L->wk) && same_packed(&L->wq, &L->wv)) {
+            q8_quantize_neon(c->h, n, d, c->xq);
+            const nc_weight_t *w3[3] = {&L->wq, &L->wk, &L->wv};
+            float *const y3[3] = {c->q, c->k, c->v};
+            packed_multi(c, 3, w3, y3, n);
+        } else {
+            matmul(c, &L->wq, c->h, n, c->q, 0);
+            matmul(c, &L->wk, c->h, n, c->k, 1);
+            matmul(c, &L->wv, c->h, n, c->v, 1);
+        }
         add_bias(c->q, L->bq, n, d);
         add_bias(c->k, L->bk, n, kvd);
         add_bias(c->v, L->bv, n, kvd);
@@ -782,8 +870,15 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
                 }
             }
         } else {
-            matmul(c, &L->w_gate, c->h, n, c->gate, 0);
-            matmul(c, &L->w_up, c->h, n, c->up, 1);
+            if (!c->precise && same_packed(&L->w_gate, &L->w_up)) {
+                q8_quantize_neon(c->h, n, d, c->xq);
+                const nc_weight_t *w2[2] = {&L->w_gate, &L->w_up};
+                float *const y2[2] = {c->gate, c->up};
+                packed_multi(c, 2, w2, y2, n);
+            } else {
+                matmul(c, &L->w_gate, c->h, n, c->gate, 0);
+                matmul(c, &L->w_up, c->h, n, c->up, 1);
+            }
             for (size_t i = 0; i < (size_t)n * f; i += 4) {
                 float32x4_t g = vld1q_f32(c->gate + i);
                 float32x4_t sg = vdivq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), exp_f32(vnegq_f32(g))));

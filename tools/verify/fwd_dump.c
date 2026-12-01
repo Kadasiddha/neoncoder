@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /* Evaluates token ids with neoncoder and writes all logits (float32, n x vocab). */
 #include <stdio.h>
 #include <stdlib.h>

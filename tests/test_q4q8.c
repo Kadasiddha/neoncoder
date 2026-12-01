@@ -9,6 +9,7 @@
 #include "../src/kernels/q8q8.h"
 #include "../src/kernels/q6k.h"
 #include "../src/kernels/q41.h"
+#include "../src/kernels/q4x4.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -432,6 +433,67 @@ static void check_q41(int rows, int cols, int n, acts_t mode) {
     free(w); free(x); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn); free(yfp);
 }
 
+/* Repacked Q4_0 (4-row groups): exact-reference budget, and bitwise equal batched vs one token at a time. */
+static void check_q4x4(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / 32;
+    size_t ny = (size_t)n * rows;
+    q4_block_t *w = malloc(sizeof(q4_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    double *exact = malloc(sizeof(double) * ny), *bound = malloc(sizeof(double) * ny);
+    q4x4_block_t *pk = malloc(q4x4_bytes(rows, cols));
+    float *y1 = malloc(sizeof(float) * ny), *yp = malloc(sizeof(float) * ny), *yt = malloc(sizeof(float) * ny);
+    fill(w, (size_t)rows * nb, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    reference(w, rows, cols, x, xq, n, exact, bound);
+    q4x4_repack(w, rows, cols, pk, 0, rows / 2 / 4 * 4);
+    q4x4_repack(w, rows, cols, pk, rows / 2 / 4 * 4, rows);
+    q4x4q8_matmul_neon(pk, rows, cols, xq, n, y1, NULL);
+    q4x4q8_matmul_neon(pk, rows, cols, xq, n, yp, pool8);
+    for (int t = 0; t < n; t++) q4x4q8_matmul_neon(pk, rows, cols, xq + (size_t)t * nb, 1, yt + (size_t)t * rows, pool8);
+    int out = 0;
+    for (size_t i = 0; i < ny; i++) out += fabs(y1[i] - exact[i]) > bound[i];
+    EXPECT(out == 0, "q4x4 %dx%d n=%d %s: %d outputs outside budget", rows, cols, n, acts_name[mode], out);
+    EXPECT(!memcmp(y1, yp, sizeof(float) * ny) && !memcmp(y1, yt, sizeof(float) * ny),
+           "q4x4 %dx%d n=%d: pooled / token-by-token not bitwise equal", rows, cols, n);
+    free(w); free(x); free(xq); free(exact); free(bound); free(pk); free(y1); free(yp); free(yt);
+}
+
+/* Repacked Q8_0: matches the row kernel's exact-reference budget; bitwise equal batched vs token-by-token. */
+static void check_q8x4(int rows, int cols, int n) {
+    int nb = cols / 32;
+    size_t ny = (size_t)n * rows;
+    q8_0_block_t *w = malloc(sizeof(q8_0_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    q8x4_block_t *pk = malloc(q8x4_bytes(rows, cols));
+    float *ys = malloc(sizeof(float) * ny), *y1 = malloc(sizeof(float) * ny), *yt = malloc(sizeof(float) * ny);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < 32; i++) w[b].qs[i] = (int8_t)(rand() % 255 - 127);
+        w[b].scale = (__fp16)(1e-4f + (float)(rand() % 100) / 1e5f);
+    }
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, ACTS_UNIFORM);
+    q8_quantize_neon(x, n, cols, xq);
+    q8x4_repack(w, rows, cols, pk, 0, rows);
+    q8q8_matmul_scalar(w, rows, cols, xq, n, ys);
+    const q8x4_block_t *pw = pk;
+    q8x4q8_matmul_multi(1, &pw, &rows, cols, xq, n, &y1, pool8);
+    for (int t = 0; t < n; t++) {
+        float *yr = yt + (size_t)t * rows;
+        q8x4q8_matmul_multi(1, &pw, &rows, cols, xq + (size_t)t * nb, 1, &yr, NULL);
+    }
+    /* Same integer sums as the scalar kernel; only fp32 summation order differs. */
+    double worst = 0;
+    for (size_t i = 0; i < ny; i++) {
+        double e = fabs(ys[i] - y1[i]) / (fabs(ys[i]) + 1e-3);
+        if (e > worst) worst = e;
+    }
+    EXPECT(worst < 1e-4, "q8x4 %dx%d n=%d: differs from scalar by %.2e", rows, cols, n, worst);
+    EXPECT(!memcmp(y1, yt, sizeof(float) * ny), "q8x4 %dx%d n=%d: batched vs token-by-token not bitwise equal", rows, cols, n);
+    free(w); free(x); free(xq); free(pk); free(ys); free(y1); free(yt);
+}
+
 int main(void) {
     srand(99);
     pool8 = q4_pool_create(8);
@@ -473,6 +535,16 @@ int main(void) {
     for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
         for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
             check_q41(shapes[s][0], shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
+
+    const int q4x4shapes[][3] = {{4, 32, 1}, {8, 96, 9}, {36, 160, 8}, {300, 3584, 17}, {512, 3584, 64}, {128, 18944, 3}};
+    for (size_t s = 0; s < sizeof(q4x4shapes) / sizeof(q4x4shapes[0]); s++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+            check_q4x4(q4x4shapes[s][0], q4x4shapes[s][1], q4x4shapes[s][2], (acts_t)m);
+
+    check_q8x4(4, 32, 1);
+    check_q8x4(8, 96, 9);
+    check_q8x4(36, 160, 8);
+    check_q8x4(512, 2048, 17);
 
     q4_pool_destroy(pool8);
     printf("%d checks, %d failed\n", checks, failures);
