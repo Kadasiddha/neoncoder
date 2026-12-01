@@ -8,6 +8,7 @@
 
 #include "kernels/q4_matmul.h"
 #include "kernels/q4q8.h"
+#include "kernels/q41.h"
 #include "kernels/q6k.h"
 #include "kernels/q8q8.h"
 #include "model.h"
@@ -79,8 +80,9 @@ static int want_matrix(const gguf_t *g, const char *name, int cols, int rows, nc
                        char *err, size_t errlen) {
     const gguf_tensor_t *t = want(g, name, (uint64_t)cols, (uint64_t)rows, 0, err, errlen);
     if (!t) return 0;
-    if (t->type != GGUF_TYPE_Q4_0 && t->type != GGUF_TYPE_Q8_0 && t->type != GGUF_TYPE_Q6_K) {
-        set_err(err, errlen, "tensor '%s' is %s; only Q4_0, Q8_0 and Q6_K matrices are supported",
+    if (t->type != GGUF_TYPE_Q4_0 && t->type != GGUF_TYPE_Q4_1 && t->type != GGUF_TYPE_Q8_0 &&
+        t->type != GGUF_TYPE_Q6_K) {
+        set_err(err, errlen, "tensor '%s' is %s; only Q4_0, Q4_1, Q8_0 and Q6_K matrices are supported",
                 name, gguf_type_name(t->type));
         return 0;
     }
@@ -104,9 +106,10 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
     if (gguf_get_str(g, "general.architecture", &arch_s)) {
         if (gguf_str_eq(arch_s, "qwen2")) arch = "qwen2";
         else if (gguf_str_eq(arch_s, "llama")) arch = "llama";
+        else if (gguf_str_eq(arch_s, "glm4")) arch = "glm4";
     }
     if (!arch) {
-        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, llama)",
+        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, llama, glm4)",
                 arch_s.ptr ? (int)(arch_s.len > 64 ? 64 : arch_s.len) : 0, arch_s.ptr ? arch_s.ptr : "");
         goto fail;
     }
@@ -191,15 +194,23 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
             !want_matrix(g, NAME("attn_k.weight"), m->d_model, kvd, &L->wk, err, errlen) ||
             !want_matrix(g, NAME("attn_v.weight"), m->d_model, kvd, &L->wv, err, errlen) ||
             !want_matrix(g, NAME("attn_output.weight"), m->d_model, m->d_model, &L->wo, err, errlen) ||
-            !want_matrix(g, NAME("ffn_gate.weight"), m->d_model, m->d_ff, &L->w_gate, err, errlen) ||
-            !want_matrix(g, NAME("ffn_up.weight"), m->d_model, m->d_ff, &L->w_up, err, errlen) ||
             !want_matrix(g, NAME("ffn_down.weight"), m->d_ff, m->d_model, &L->w_down, err, errlen))
             goto fail;
+        /* GLM-4 stores gate and up as one [gate; up] matrix. */
+        L->fused_gate_up = !gguf_find_tensor(g, NAME("ffn_gate.weight"));
+        if (L->fused_gate_up) {
+            if (!want_matrix(g, NAME("ffn_up.weight"), m->d_model, 2 * m->d_ff, &L->w_up, err, errlen)) goto fail;
+        } else if (!want_matrix(g, NAME("ffn_gate.weight"), m->d_model, m->d_ff, &L->w_gate, err, errlen) ||
+                   !want_matrix(g, NAME("ffn_up.weight"), m->d_model, m->d_ff, &L->w_up, err, errlen)) {
+            goto fail;
+        }
         /* Qwen2 has q/k/v biases; tolerate their absence but not a wrong shape. */
         char berr[256] = "";
         L->bq = want_f32(g, NAME("attn_q.bias"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
         L->bk = want_f32(g, NAME("attn_k.bias"), (uint64_t)kvd, 1, berr, sizeof(berr));
         L->bv = want_f32(g, NAME("attn_v.bias"), (uint64_t)kvd, 1, berr, sizeof(berr));
+        L->attn_post_norm = want_f32(g, NAME("post_attention_norm.weight"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
+        L->ffn_post_norm = want_f32(g, NAME("post_ffw_norm.weight"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
         if (berr[0]) {
             set_err(err, errlen, "%s", berr);
             goto fail;
@@ -262,7 +273,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->k = malloc(sizeof(float) * BATCH * kvd);
     c->v = malloc(sizeof(float) * BATCH * kvd);
     c->att = malloc(sizeof(float) * BATCH * d);
-    c->gate = malloc(sizeof(float) * BATCH * f);
+    c->gate = malloc(sizeof(float) * BATCH * 2 * f); /* fused gate+up writes 2 * d_ff per token */
     c->up = malloc(sizeof(float) * BATCH * f);
     c->xq = malloc(sizeof(q8_block_t) * BATCH * (size_t)((f > d ? f : d) / 32));
     size_t rope = (size_t)n_ctx * (size_t)(m->head_dim / 2);
@@ -379,12 +390,14 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
     if (c->precise) {
         if (w->type == GGUF_TYPE_Q4_0) q4_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         else if (w->type == GGUF_TYPE_Q6_K) q6kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
+        else if (w->type == GGUF_TYPE_Q4_1) q41f_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         else q8f_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         return;
     }
     if (!quantized) q8_quantize_neon(x, n, w->cols, c->xq);
     if (w->type == GGUF_TYPE_Q4_0) q4q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q6_K) q6k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
+    else if (w->type == GGUF_TYPE_Q4_1) q41q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else q8q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
 }
 
@@ -751,17 +764,35 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
         }
 
         matmul(c, &L->wo, c->att, n, c->h, 0);
+        if (L->attn_post_norm)
+            for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->h + (size_t)t * d, L->attn_post_norm, d, m->norm_eps);
         for (size_t i = 0; i < (size_t)n * d; i++) c->x[i] += c->h[i];
 
         for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->x + (size_t)t * d, L->ffn_norm, d, m->norm_eps);
-        matmul(c, &L->w_gate, c->h, n, c->gate, 0);
-        matmul(c, &L->w_up, c->h, n, c->up, 1);
-        for (size_t i = 0; i < (size_t)n * f; i += 4) {
-            float32x4_t g = vld1q_f32(c->gate + i);
-            float32x4_t sg = vdivq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), exp_f32(vnegq_f32(g))));
-            vst1q_f32(c->gate + i, vmulq_f32(sg, vld1q_f32(c->up + i)));
+        if (L->fused_gate_up) {
+            /* Token t's [gate | up] sits at gate + 2*f*t; the product is packed to gate + f*t (never ahead of a read). */
+            matmul(c, &L->w_up, c->h, n, c->gate, 0);
+            for (int t = 0; t < n; t++) {
+                const float *gt = c->gate + (size_t)t * 2 * f, *ut = gt + f;
+                float *o = c->gate + (size_t)t * f;
+                for (int i = 0; i < f; i += 4) {
+                    float32x4_t g = vld1q_f32(gt + i), u = vld1q_f32(ut + i);
+                    float32x4_t sg = vdivq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), exp_f32(vnegq_f32(g))));
+                    vst1q_f32(o + i, vmulq_f32(sg, u));
+                }
+            }
+        } else {
+            matmul(c, &L->w_gate, c->h, n, c->gate, 0);
+            matmul(c, &L->w_up, c->h, n, c->up, 1);
+            for (size_t i = 0; i < (size_t)n * f; i += 4) {
+                float32x4_t g = vld1q_f32(c->gate + i);
+                float32x4_t sg = vdivq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), exp_f32(vnegq_f32(g))));
+                vst1q_f32(c->gate + i, vmulq_f32(sg, vld1q_f32(c->up + i)));
+            }
         }
         matmul(c, &L->w_down, c->gate, n, c->h, 0);
+        if (L->ffn_post_norm)
+            for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->h + (size_t)t * d, L->ffn_post_norm, d, m->norm_eps);
         for (size_t i = 0; i < (size_t)n * d; i++) c->x[i] += c->h[i];
     }
     c->pos += n;

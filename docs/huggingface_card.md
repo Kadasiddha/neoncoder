@@ -6,6 +6,7 @@ base_model:
 - Qwen/Qwen2.5-Coder-3B-Instruct
 - Qwen/Qwen2.5-Coder-7B-Instruct
 - deepseek-ai/deepseek-coder-1.3b-instruct
+- zai-org/GLM-4-9B-0414
 tags:
 - gguf
 - inference
@@ -15,13 +16,14 @@ tags:
 - code
 ---
 
-# Qwen2.5-Coder and DeepSeek-Coder on neoncoder
+# Qwen2.5-Coder, DeepSeek-Coder and GLM-4 on neoncoder
 
 [neoncoder](https://github.com/Kadasiddha/neoncoder) is a small,
 dependency-free C inference engine with hand-written ARM NEON kernels for
 macOS (Apple Silicon) and AArch64 Linux. This page shows how Qwen's official
-**Qwen2.5-Coder-Instruct GGUF** files (and DeepSeek-Coder-1.3B-Instruct) run
-on it, measured side by side with llama.cpp on the same machine.
+**Qwen2.5-Coder-Instruct GGUF** files (plus DeepSeek-Coder-1.3B-Instruct and
+GLM-4-9B-0414) run on it, measured side by side with llama.cpp on the same
+machine.
 
 This repository contains no model weights. Download the GGUF files from
 Qwen's own repositories (Apache 2.0), for example
@@ -55,6 +57,9 @@ git clone https://github.com/Kadasiddha/neoncoder && cd neoncoder && make
 | Qwen2.5-Coder-3B | Q4_0 | 2.00 GB | 74 / 145 (51%) | 26.6 / 30.3 (88%) | 0.05 s / 0.87 s | 1.85 GB / 3.87 GB |
 | Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 28 / 66 (42%) | 12.9 / 13.8 (94%) | 0.05 s / 3.16 s | 4.15 GB / 8.26 GB |
 | DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 182 / 309 (59%) | 38.7 / 38.5 (100%) | 0.01 s / 1.50 s | 1.38 GB / 3.14 GB |
+| GLM-4-9B-0414 ¹ | Q4_0 | 5.48 GB | 21 / 40 (52%) | 9.5 / 10.8 (88%) | 0.06 s / 4.41 s | 5.17 GB / 9.43 GB |
+
+¹ GLM-4-9B: the engines were measured back to back after a warm-up rather than alternated, because alternating evicted the 5.5 GB model from memory on this 16 GB machine (llama.cpp peaks at 9.4 GB on it).
 
 **Accuracy** (logits for a 34-token code prompt vs an exact float64
 computation of the same quantized model; greedy text compared token by token
@@ -67,10 +72,12 @@ on 5 prompts):
 | Qwen2.5-Coder-3B | 3.3% / 2.1e-03 / 100% | 0.00010% / 3e-12 | 3.3% / 1.7e-03 / 97% | 3.3% / 1.9e-03 | 97% | 3 of 5 prompts fully; 419 of 495 tokens |
 | Qwen2.5-Coder-7B | 1.1% / 8.7e-05 / 100% | 0.00006% / 9e-13 | 1.6% / 2.2e-04 / 100% | 1.6% / 1.8e-04 | 100% | 3 of 5 prompts fully; 361 of 507 tokens |
 | DeepSeek-Coder-1.3B | 1.7% / 8.5e-05 / 100% | 0.00010% / 4e-13 | 2.4% / 1.0e-04 / 100% | 2.5% / 8.0e-05 | 100% | 4 of 5 prompts fully; 432 of 521 tokens |
+| GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
 
 
-- Generation speed is 87-94% of llama.cpp on Qwen (closest on the 7B) and
-  on par on DeepSeek-Coder; prompt processing is about half as fast.
+- Generation speed is 87-94% of llama.cpp on Qwen (closest on the 7B), 88% on
+  GLM-4-9B and on par on DeepSeek-Coder; prompt processing is about half as
+  fast.
 - neoncoder loads in ~0.05 s and uses about half the memory, because it uses
   the memory-mapped weights in place.
 - Accuracy is on par with llama.cpp in the default int8 mode; `--precise`

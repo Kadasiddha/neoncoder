@@ -18,7 +18,7 @@ def text(k):
     return bytes(f.parts[f.data[0]]).decode()
 
 A = text("general.architecture")
-assert A in ("qwen2", "llama"), A
+assert A in ("qwen2", "llama", "glm4"), A
 L, d = meta(f"{A}.block_count"), meta(f"{A}.embedding_length")
 H = meta(f"{A}.attention.head_count")
 Hkv = meta(f"{A}.attention.head_count_kv") if f"{A}.attention.head_count_kv" in r.fields else H
@@ -82,10 +82,20 @@ for l in range(L):
         sc = qh @ kh.T / np.sqrt(hd) + mask
         sc = np.exp(sc - sc.max(axis=1, keepdims=True))
         out[:, hh*hd:(hh+1)*hd] = (sc / sc.sum(axis=1, keepdims=True)) @ vh
-    x = x + out @ W(p + "attn_output.weight").T
+    o = out @ W(p + "attn_output.weight").T
+    if p + "post_attention_norm.weight" in T:
+        o = rms(o, W(p + "post_attention_norm.weight"))
+    x = x + o
     h = rms(x, W(p + "ffn_norm.weight"))
-    g, u = h @ W(p + "ffn_gate.weight").T, h @ W(p + "ffn_up.weight").T
-    x = x + (g / (1 + np.exp(-g)) * u) @ W(p + "ffn_down.weight").T
+    if p + "ffn_gate.weight" in T:
+        g, u = h @ W(p + "ffn_gate.weight").T, h @ W(p + "ffn_up.weight").T
+    else:  # GLM-4: fused [gate; up]
+        gu = h @ W(p + "ffn_up.weight").T
+        g, u = gu[:, :gu.shape[1] // 2], gu[:, gu.shape[1] // 2:]
+    o = (g / (1 + np.exp(-g)) * u) @ W(p + "ffn_down.weight").T
+    if p + "post_ffw_norm.weight" in T:
+        o = rms(o, W(p + "post_ffw_norm.weight"))
+    x = x + o
 x = rms(x, W("output_norm.weight"))
 out_name = "output.weight" if "output.weight" in T else "token_embd.weight"
 vocab = int(T[out_name].shape[1])

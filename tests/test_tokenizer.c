@@ -69,23 +69,35 @@ static void print_escaped(const char *s, size_t n) {
 }
 
 /*
- * Text a plain (no control tokens) round trip should give back: the NFC form
- * for normalizing tokenizers; otherwise the input itself, except that bytes
- * never valid in UTF-8 (0xC0, 0xC1, 0xF5-0xFF) come back as the characters
- * U+00C0-U+00FF, because DeepSeek-Coder only has those as added tokens.
+ * What each byte that is never valid UTF-8 (0xC0, 0xC1, 0xF5-0xFF) decodes back
+ * to when encoded alone: itself when the vocabulary has a byte token for it;
+ * DeepSeek-Coder instead maps those bytes to added tokens (characters U+00C0..U+00FF).
  */
+static char byte_back[256][4];
+static size_t byte_back_len[256];
+
+static void learn_byte_back(const tok_t *t) {
+    for (int b = 0; b < 256; b++) {
+        byte_back[b][0] = (char)b;
+        byte_back_len[b] = 1;
+        if (!(b == 0xC0 || b == 0xC1 || b >= 0xF5)) continue;
+        char c = (char)b;
+        int32_t id;
+        if (tok_encode(t, &c, 1, 0, &id, 1) != 1) continue;
+        size_t n = tok_decode(t, id, byte_back[b], sizeof(byte_back[b]));
+        byte_back_len[b] = n <= sizeof(byte_back[b]) ? n : 1;
+    }
+}
+
+/* Text a plain round trip should give back: the NFC form for normalizing tokenizers, else the input with byte_back applied. */
 static char *expected_plain(const tok_t *t, const char *s, size_t len, size_t *out_len) {
     if (tok_normalizes(t)) return nfc_all(s, len, out_len);
-    char *o = malloc(len * 2 + 1);
+    char *o = malloc(len * 4 + 1);
     size_t k = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char b = (unsigned char)s[i];
-        if (b == 0xC0 || b == 0xC1 || b >= 0xF5) {
-            o[k++] = (char)0xC3;
-            o[k++] = (char)(0x80 | (b & 0x3F));
-        } else {
-            o[k++] = (char)b;
-        }
+        memcpy(o + k, byte_back[b], byte_back_len[b]);
+        k += byte_back_len[b];
     }
     *out_len = k;
     return o;
@@ -114,7 +126,27 @@ static void check_builtin_deepseek(const tok_t *t) {
     free(ids);
 }
 
+static void check_builtin_glm4(const tok_t *t) {
+    EXPECT(!tok_normalizes(t) && !tok_add_bos(t) && tok_eos(t) == 151336 && tok_special(t, "<|user|>") == 151336,
+           "glm4: eos is <|user|>, no BOS, no normalization");
+    EXPECT(tok_special(t, "[gMASK]") == 151331 && tok_special(t, "<sop>") == 151333 && tok_is_special(t, 151337),
+           "glm4 control tokens");
+    size_t n;
+    const char *s = "[gMASK]<sop><|user|>\nhi<|assistant|>";
+    int32_t *ids = encode(t, s, strlen(s), 1, &n);
+    EXPECT(ids && n >= 5 && ids[0] == 151331 && ids[1] == 151333 && ids[n - 1] == 151337, "glm4 chat prefix parsed");
+    free(ids);
+    /* ignore_merges: "12345" splits as 123|45 and each group that is a vocabulary entry is one token. */
+    ids = encode(t, "12345", 5, 0, &n);
+    EXPECT(ids && n == 2, "digits grouped by three (got %zu tokens)", n);
+    free(ids);
+}
+
 static void check_builtin(const tok_t *t) {
+    if (tok_special(t, "[gMASK]") >= 0) {
+        check_builtin_glm4(t);
+        return;
+    }
     if (!tok_normalizes(t)) {
         check_builtin_deepseek(t);
         return;
@@ -351,6 +383,7 @@ int main(int argc, char **argv) {
     }
     printf("loaded %d tokens in %.1f ms\n", tok_n_vocab(t), load * 1e3);
 
+    learn_byte_back(t);
     check_builtin(t);
     check_corpus(t, corpus);
     check_fuzz(t, rounds);

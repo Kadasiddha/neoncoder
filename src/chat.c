@@ -12,12 +12,29 @@
 chat_format_t chat_format(const gguf_t *g) {
     gguf_str_t pre;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) return CHAT_DEEPSEEK;
+    if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "glm4")) return CHAT_GLM4;
     return CHAT_CHATML;
 }
 
 static int is_role(const chat_msg_t *m, const char *r) { return !strcmp(m->role, r); }
 
 void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
+    if (f == CHAT_GLM4) {
+        /* System messages first (in order), then the other turns; no default system message. */
+        sb_puts(out, "[gMASK]<sop>");
+        for (int i = 0; i < n; i++)
+            if (is_role(&msgs[i], "system")) {
+                sb_puts(out, "<|system|>\n");
+                sb_put(out, msgs[i].text, msgs[i].len);
+            }
+        for (int i = 0; i < n; i++) {
+            if (is_role(&msgs[i], "system")) continue;
+            sb_puts(out, is_role(&msgs[i], "user") ? "<|user|>\n" : "<|assistant|>\n");
+            sb_put(out, msgs[i].text, msgs[i].len);
+        }
+        sb_puts(out, "<|assistant|>");
+        return;
+    }
     if (f == CHAT_DEEPSEEK) {
         /* Rendered as Hugging Face renders the model's template (trim_blocks, lstrip_blocks). */
         int has_system = 0;
@@ -53,12 +70,14 @@ void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
 
 int chat_stop_ids(const tok_t *t, int32_t *out, int max) {
     static const char *names[] = {"<|im_end|>", "<|endoftext|>", "<|EOT|>",
-                                  ("<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>")};
+                                  ("<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"),
+                                  "<|user|>", "<|observation|>"};
+    enum { NNAMES = sizeof(names) / sizeof(names[0]) };
     int n = 0;
-    int32_t cand[5];
+    int32_t cand[NNAMES + 1];
     cand[0] = tok_eos(t);
-    for (int i = 0; i < 4; i++) cand[i + 1] = tok_special(t, names[i]);
-    for (int i = 0; i < 5 && n < max; i++) {
+    for (int i = 0; i < NNAMES; i++) cand[i + 1] = tok_special(t, names[i]);
+    for (int i = 0; i < NNAMES + 1 && n < max; i++) {
         int dup = cand[i] < 0;
         for (int k = 0; k < n && !dup; k++) dup = out[k] == cand[i];
         if (!dup) out[n++] = cand[i];

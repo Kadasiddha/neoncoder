@@ -8,6 +8,7 @@
 #include "../src/kernels/q4q8.h"
 #include "../src/kernels/q8q8.h"
 #include "../src/kernels/q6k.h"
+#include "../src/kernels/q41.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -369,6 +370,68 @@ static void check_batched(int rows, int cols, int n, q4_pool_t *pool) {
     free(w4); free(w8); free(x); free(xq); free(yb); free(ys); free(exact); free(bound);
 }
 
+/* Q4_1 weights (q * d + m): fp32 and int8 paths vs an exact double reference built from the block fields. */
+static void check_q41(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / 32;
+    size_t ny = (size_t)n * rows;
+    q41_block_t *w = malloc(sizeof(q41_block_t) * (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    float *y8s = malloc(sizeof(float) * ny), *y8n = malloc(sizeof(float) * ny), *y8p = malloc(sizeof(float) * ny);
+    float *yfs = malloc(sizeof(float) * ny), *yfn = malloc(sizeof(float) * ny), *yfp = malloc(sizeof(float) * ny);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < 16; i++) w[b].qs[i] = (uint8_t)rand();
+        w[b].scale = (__fp16)(1e-3f + (float)(rand() % 100) / 1e4f);
+        w[b].min = (__fp16)(-(float)(rand() % 100) / 1e3f);
+    }
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    q41q8_matmul_scalar(w, rows, cols, xq, n, y8s);
+    q41q8_matmul_neon(w, rows, cols, xq, n, y8n, NULL);
+    q41q8_matmul_neon(w, rows, cols, xq, n, y8p, pool8);
+    q41f_matmul_scalar(w, rows, cols, x, n, yfs);
+    q41f_matmul_neon(w, rows, cols, x, n, yfn, NULL);
+    q41f_matmul_neon(w, rows, cols, x, n, yfp, pool8);
+
+    int out8 = 0, outf = 0;
+    double se8 = 0, sef = 0, ss = 0;
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            double exact = 0, abs_wx = 0, quant = 0, abs_x = 0;
+            for (int b = 0; b < nb; b++) {
+                const q41_block_t *blk = &w[(size_t)r * nb + b];
+                double abs_w = 0;
+                for (int j = 0; j < 32; j++) {
+                    int q = j < 16 ? (blk->qs[j] & 0x0F) : (blk->qs[j - 16] >> 4);
+                    double wv = q * (double)blk->scale + (double)blk->min;
+                    double xv = x[(size_t)t * cols + b * 32 + j];
+                    exact += wv * xv;
+                    abs_wx += fabs(wv * xv);
+                    abs_w += fabs(wv);
+                    abs_x += fabs(xv) * (15 * fabs((double)blk->scale) + fabs((double)blk->min));
+                }
+                quant += 0.5 * xq[(size_t)t * nb + b].scale * abs_w;
+            }
+            /* The two-sum form (d*sum(qx) + m*sum(x)) rounds terms whose size is bounded by abs_x, not abs_wx. */
+            double fb = 2.0 * cols * FLT_EPSILON * (abs_wx + abs_x) + 1e-30;
+            double b8 = quant * (1 + 1e-5) + fb + 2.0 * cols * FLT_EPSILON * quant;
+            size_t i = (size_t)t * rows + r;
+            out8 += fabs(y8s[i] - exact) > b8 || fabs(y8n[i] - exact) > b8;
+            outf += fabs(yfs[i] - exact) > fb || fabs(yfn[i] - exact) > fb;
+            se8 += (y8n[i] - exact) * (y8n[i] - exact);
+            sef += (yfn[i] - exact) * (yfn[i] - exact);
+            ss += exact * exact;
+        }
+    EXPECT(out8 == 0, "q41q8 %dx%d n=%d %s: %d outputs outside budget", rows, cols, n, acts_name[mode], out8);
+    EXPECT(outf == 0, "q41f %dx%d n=%d %s: %d outputs outside fp32 bound", rows, cols, n, acts_name[mode], outf);
+    EXPECT(memcmp(y8n, y8p, sizeof(float) * ny) == 0 && memcmp(yfn, yfp, sizeof(float) * ny) == 0,
+           "q41 %dx%d: pooled not bitwise equal", rows, cols);
+    printf("%5dx%-5d n=%d %-8s  Q4_1 weights, rel RMS error vs exact: fp32 path %.2e  int8 path %.2e\n",
+           rows, cols, n, acts_name[mode], sqrt(sef / ss), sqrt(se8 / ss));
+    free(w); free(x); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn); free(yfp);
+}
+
 int main(void) {
     srand(99);
     pool8 = q4_pool_create(8);
@@ -406,6 +469,10 @@ int main(void) {
         }
     printf("batched kernels: %d shape/token-count combinations checked against single-token and exact\n", nbatched);
     q4_pool_destroy(pool3);
+
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+            check_q41(shapes[s][0], shapes[s][1], s % 2 ? 3 : 1, (acts_t)m);
 
     q4_pool_destroy(pool8);
     printf("%d checks, %d failed\n", checks, failures);

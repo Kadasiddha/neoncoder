@@ -9,7 +9,7 @@
 #include "tokenizer.h"
 
 /* Prompt formats, matching each model's Hugging Face chat template. */
-typedef enum { CHAT_CHATML, CHAT_DEEPSEEK } chat_format_t;
+typedef enum { CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4 } chat_format_t;
 
 typedef struct {
     const char *role; /* "system", "user" or "assistant" */
@@ -17,7 +17,7 @@ typedef struct {
     size_t len;
 } chat_msg_t;
 
-/* Picks the format from the model's tokenizer (qwen2 -> ChatML, deepseek-coder -> DeepSeek). */
+/* Picks the format from the model's tokenizer (qwen2 -> ChatML, deepseek-coder -> DeepSeek, glm4 -> GLM-4). */
 chat_format_t chat_format(const gguf_t *g);
 
 /*

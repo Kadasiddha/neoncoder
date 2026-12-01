@@ -39,14 +39,14 @@ not a toy, so any performance claim here is checkable against public numbers.
 
 ## Status
 
-**v1 — runs Qwen2.5-Coder (0.5B-7B) and DeepSeek-Coder end to end,
-measured against llama.cpp.** Kernels, thread pool, GGUF loader, the qwen2
-and llama forward passes, tokenizer, CLI and the local API server work and
-are checked against independent references (see [Testing](#testing) and
-[neoncoder vs llama.cpp](#neoncoder-vs-llamacpp)). Next: GLM-4.
+**v1 — runs Qwen2.5-Coder (0.5B-7B), DeepSeek-Coder and GLM-4-9B end to
+end, measured against llama.cpp.** Kernels, thread pool, GGUF loader, the
+qwen2, llama and glm4 forward passes, tokenizer, CLI and the local API
+server work and are checked against independent references (see
+[Testing](#testing) and [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp)).
 
 - [x] Quantized kernels, NEON with plain-C references, multi-threaded:
-      Q4_0, Q8_0 and Q6_K weights, each with fp32 or int8 activations
+      Q4_0, Q4_1, Q8_0 and Q6_K weights, each with fp32 or int8 activations
       (`SDOT`, with a fallback for CPUs without it).
       Weight blocks are byte-compatible with GGUF, so weights are used in
       place from the memory-mapped file.
@@ -56,32 +56,34 @@ are checked against independent references (see [Testing](#testing) and
 - [x] GGUF loader (`src/gguf.c`): bounds-checks every length, count and
       offset, so malformed files fail with a message instead of reading out
       of bounds. `gguf_inspect` prints a file's contents.
-- [x] Forward pass (`src/model.c`) for the qwen2 and llama architectures:
-      embedding, RMSNorm, attention with RoPE (NEOX or adjacent-pair style,
-      full or partial rotation, linear position scaling), grouped-query heads
-      and a KV cache, SwiGLU MLP, output projection; batched prompt
-      processing; `--precise` mode keeps fp32 activations everywhere.
+- [x] Forward pass (`src/model.c`) for the qwen2, llama and glm4
+      architectures: embedding, RMSNorm, attention with RoPE (NEOX or
+      adjacent-pair style, full or partial rotation, linear position
+      scaling), grouped-query heads and a KV cache, SwiGLU MLP (separate or
+      fused gate/up), GLM-4's post-attention and post-MLP norms, output
+      projection; batched prompt processing; `--precise` mode keeps fp32
+      activations everywhere.
 - [x] Tokenizer (`src/tokenizer.c`): byte-level BPE with the Qwen2 (NFC +
-      regex split) and DeepSeek-Coder (split chain, no normalization)
-      pre-tokenizers, written from scratch; token ids identical to Hugging
-      Face's tokenizer on every comparable test string (6,285 for Qwen,
-      6,495 for DeepSeek: code, Unicode, chat templates, random text)
+      regex split), DeepSeek-Coder (split chain, no normalization) and GLM-4
+      (regex split, `ignore_merges`) pre-tokenizers, written from scratch;
+      token ids identical to Hugging Face's tokenizer on every comparable
+      test string (6,285 for Qwen, 6,495 for DeepSeek, 6,579 for GLM-4: code,
+      Unicode, chat templates, random text)
 - [x] Generation loop and CLI: `neoncoder -m model.gguf -p "..."`, greedy or
       temperature / top-k / top-p sampling, `--chat` with each model's own
-      chat format (ChatML for Qwen, DeepSeek's instruction format; rendering
-      identical to Hugging Face's `apply_chat_template`)
+      chat format (ChatML for Qwen, DeepSeek's instruction format, GLM-4's
+      `[gMASK]<sop>` format; rendering identical to Hugging Face's
+      `apply_chat_template`)
 - [x] Output compared with llama.cpp on the same model and tokens:
       identical next-token choices and matching greedy text (see
       [Against llama.cpp](#against-llamacpp))
 - [x] Speed, memory and accuracy compared with llama.cpp on Qwen2.5-Coder
-      0.5B, 1.5B, 3B and 7B and DeepSeek-Coder-1.3B (see
+      0.5B, 1.5B, 3B and 7B, DeepSeek-Coder-1.3B and GLM-4-9B (see
       [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp))
 - [x] LLaMA architecture (DeepSeek-Coder and other llama-family models with
       the supported tokenizers)
-- [ ] GLM-4-9B (partial-rotary attention, extra norms; license to be
-      checked on the model card), with the same checks: loader, forward pass
-      vs float64 reference, tokenizer vs Hugging Face, greedy output vs
-      llama.cpp
+- [x] GLM-4 architecture (GLM-4-9B-0414, MIT license): partial-rotary
+      attention, post-norms, fused gate/up, Q4_1 weights
 - [x] `neoncoder serve`: OpenAI-compatible local HTTP API (`/v1/chat/completions`,
       `/v1/completions`, `/v1/models`, streaming), so coding tools that speak
       the OpenAI API (Aider, Continue, OpenAI SDKs, Claude Code via a proxy
@@ -104,10 +106,10 @@ are checked against independent references (see [Testing](#testing) and
   <img alt="Line chart: tokens per second versus model size, neoncoder vs llama.cpp" src="docs/images/tokens_vs_size_light.svg">
 </picture>
 
-**Speed, load time and memory** (Qwen's official Q4_0 GGUF files, and
-mradermacher's Q8_0 conversion of DeepSeek-Coder-1.3B-Instruct, which is
-under the DeepSeek license; percentages are neoncoder as a share of
-llama.cpp):
+**Speed, load time and memory** (Qwen's official Q4_0 GGUF files;
+mradermacher's Q8_0 conversion of DeepSeek-Coder-1.3B-Instruct, under the
+DeepSeek license; bartowski's Q4_0 conversion of GLM-4-9B-0414, MIT;
+percentages are neoncoder as a share of llama.cpp):
 
 | Model | Quant | File | Prompt pp512, tok/s<br>neoncoder / llama.cpp | Generation tg128, tok/s<br>neoncoder / llama.cpp | Load time<br>neoncoder / llama.cpp | Peak memory<br>neoncoder / llama.cpp |
 |---|---|---|---|---|---|---|
@@ -116,6 +118,9 @@ llama.cpp):
 | Qwen2.5-Coder-3B | Q4_0 | 2.00 GB | 74 / 145 (51%) | 26.6 / 30.3 (88%) | 0.05 s / 0.87 s | 1.85 GB / 3.87 GB |
 | Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 28 / 66 (42%) | 12.9 / 13.8 (94%) | 0.05 s / 3.16 s | 4.15 GB / 8.26 GB |
 | DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 182 / 309 (59%) | 38.7 / 38.5 (100%) | 0.01 s / 1.50 s | 1.38 GB / 3.14 GB |
+| GLM-4-9B-0414 ¹ | Q4_0 | 5.48 GB | 21 / 40 (52%) | 9.5 / 10.8 (88%) | 0.06 s / 4.41 s | 5.17 GB / 9.43 GB |
+
+¹ GLM-4-9B: the engines were measured back to back after a warm-up rather than alternated, because alternating evicted the 5.5 GB model from memory on this 16 GB machine (llama.cpp peaks at 9.4 GB on it).
 
 **Accuracy** — logits for a 34-token code prompt compared with an exact
 float64 computation of the same quantized model ("error" is relative RMS
@@ -130,22 +135,24 @@ by token on 5 prompts (both engines tokenized every prompt identically):
 | Qwen2.5-Coder-3B | 3.3% / 2.1e-03 / 100% | 0.00010% / 3e-12 | 3.3% / 1.7e-03 / 97% | 3.3% / 1.9e-03 | 97% | 3 of 5 prompts fully; 419 of 495 tokens |
 | Qwen2.5-Coder-7B | 1.1% / 8.7e-05 / 100% | 0.00006% / 9e-13 | 1.6% / 2.2e-04 / 100% | 1.6% / 1.8e-04 | 100% | 3 of 5 prompts fully; 361 of 507 tokens |
 | DeepSeek-Coder-1.3B | 1.7% / 8.5e-05 / 100% | 0.00010% / 4e-13 | 2.4% / 1.0e-04 / 100% | 2.5% / 8.0e-05 | 100% | 4 of 5 prompts fully; 432 of 521 tokens |
+| GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
 
 
 **What this shows**
 
 - **Generation speed is close:** 87-94% of llama.cpp on Qwen (closest on the
-  7B, the main target) and on par with it on DeepSeek-Coder (Q8_0).
+  7B, the main target), 88% on GLM-4-9B, and on par on DeepSeek-Coder (Q8_0).
 - **Prompt processing is about half as fast** (42-59%). This is the main
   remaining gap: llama.cpp's batched matrix kernels are more heavily tuned.
 - **Startup and memory:** neoncoder memory-maps the weights and uses them in
   place, so it loads in ~0.05 s and uses about half the memory (on the 7B:
-  0.05 s vs 3.2 s, 4.2 GB vs 8.3 GB peak).
+  0.05 s vs 3.2 s, 4.2 GB vs 8.3 GB peak; on GLM-4-9B: 5.2 GB vs 9.4 GB,
+  which is the difference between fitting comfortably on a 16 GB Mac or not).
 - **Accuracy is on par, and `--precise` is far closer:** the default int8
   mode is as close to exact math as llama.cpp's default (lower KL divergence
-  on Qwen 0.5B and 7B and DeepSeek-Coder, slightly higher on Qwen 1.5B and
-  3B, and the same top-1 choices or better), and `--precise` is ~10,000x
-  closer than either. Where greedy text
+  on Qwen 0.5B and 7B, DeepSeek-Coder and GLM-4, slightly higher on Qwen
+  1.5B and 3B, and the same top-1 choices or better), and `--precise` is
+  ~10,000x closer than either. Where greedy text
   diverges, it is at near-ties between two tokens (logit gaps of ~0.03-0.06
   out of ~19 in the cases checked), where rounding decides.
 
@@ -194,6 +201,7 @@ the published hash, verified, and then deleted to save space.
 | Qwen2.5-Coder-7B-Instruct Q4_0 (Qwen, 4.43 GB) | qwen2 | 339 tensors, 29 keys: identical | 16 tensors (Q4_0 + Q6_K output): fp32 path 3.0e-7, int8 path 1.2% | precise: 1.1e-6, top-1 100%; int8: 0.8% mean, top-1 100%, top-5 100% |
 | DeepSeek-Coder-1.3B-Instruct Q4_0 (TheBloke, 0.78 GB) | llama | 219 tensors, 22 keys: identical | 15 Q4_0 tensors: fp32 path 1.8e-7, int8 path 1.5% | (older conversion without a tokenizer type; the Q8_0 file below was used for the model) |
 | DeepSeek-Coder-1.3B-Instruct Q8_0 (mradermacher, 1.43 GB) | llama | — | — | precise: 1.0e-6, top-1 100%; int8: 1.7% mean, top-1 100% (70-token code prompt) |
+| GLM-4-9B-0414 Q4_0 (bartowski, 5.48 GB) | glm4 | 523 tensors, 37 keys: identical | 14 tensors (Q4_0, Q4_1, Q6_K): fp32 path 5.6e-7, int8 path 1.3% | precise: 1.0e-6, top-1 100%; int8: 2.1% mean, top-1 100% (57-token code prompt) |
 | Inkling 2 Mini IQ2_XXS (Xylolabs, 8.49 GB) | inkling2_loop (MoE, looped) | 744 tensors, 63 keys: identical (53 tensors use types neoncoder doesn't implement; reported as such) | 7 Q8_0/Q6_K tensors: fp32 path 2.8e-7, int8 path 1.7% | not run: architecture and tokenizer rejected with a clear message (v3 work) |
 
 Relative errors are RMS over all outputs; "top-1" is how often our most

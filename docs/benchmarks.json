@@ -568,6 +568,112 @@
      "identical": true
     }
    ]
+  },
+  {
+   "name": "GLM-4-9B-0414",
+   "params_b": 9.4,
+   "file": "model.gguf",
+   "file_gb": 5.477463424,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 20.75,
+    "pp_rounds": [
+     20.75,
+     18.87
+    ],
+    "tg": 9.5,
+    "tg_rounds": [
+     9.5,
+     9.22
+    ],
+    "load_s": 0.06,
+    "peak_rss_gb": 5.167038464
+   },
+   "llamacpp": {
+    "pp": 40.17,
+    "pp_rounds": [
+     40.17,
+     37.39
+    ],
+    "tg": 10.84,
+    "tg_rounds": [
+     10.84,
+     10.79
+    ],
+    "load_s": 4.41,
+    "peak_rss_gb": 9.432072192
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.020689927991464133,
+     "kl_mean": 8.472271856319913e-05,
+     "kl_max": 0.0032408407083111654,
+     "top1_vs_exact": 1.0
+    },
+    "neoncoder_precise": {
+     "rel_rms": 1.029661086379016e-06,
+     "kl_mean": 2.380893584606628e-13,
+     "kl_max": 2.52500690082793e-12,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.028067421231921477,
+     "kl_mean": 0.00012277950507870477,
+     "kl_max": 0.0035111642642491124,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.027950352912887413,
+     "kl_mean": 0.0001618216123347058,
+     "kl_max": 0.00634683452191191,
+     "top1_vs_exact": 1.0
+    },
+    "top1_neoncoder_vs_llamacpp": 1.0,
+    "positions": 57
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 105,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 58,
+     "neoncoder_tokens": 58,
+     "identical_prefix": 58,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 12,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 110,
+     "neoncoder_tokens": 110,
+     "identical_prefix": 110,
+     "identical": true
+    }
+   ],
+   "speed_note": "measured back to back after a warm-up (all neoncoder rounds, then all llama.cpp rounds) because alternating the engines evicted this 5.5 GB model from memory on the 16 GB machine"
   }
  ],
  "machine": "MacBook Air (M1, 2020), 16 GB, 512 GB SSD, macOS 27.2.1 - 4 threads - best of 3-6 alternating runs",

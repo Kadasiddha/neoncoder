@@ -36,7 +36,7 @@ typedef struct {
     int control; /* control tokens are only matched when parsing special tokens */
 } added_t;
 
-enum { PRE_QWEN2, PRE_DEEPSEEK_CODER };
+enum { PRE_QWEN2, PRE_DEEPSEEK_CODER, PRE_GLM4 };
 
 struct tok {
     int32_t n_vocab;
@@ -51,6 +51,9 @@ struct tok {
     uint8_t added_first[256];
     int32_t bos, eos;
     int pre, add_bos;
+    /* ignore_merges: a pre-token that is itself a vocabulary entry is emitted whole (GLM-4). */
+    int32_t *word_slot;
+    uint64_t word_mask;
 };
 
 __attribute__((format(printf, 3, 4)))
@@ -316,9 +319,10 @@ static uint32_t fold_ascii(uint32_t cp) {
 /*
  * Length of the pre-token starting at i, following the Qwen2 split pattern
  * (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
- * with leftmost-first alternation and backtracking resolved by hand.
+ * with leftmost-first alternation and backtracking resolved by hand. GLM-4
+ * uses the same pattern with \p{N}{1,3} (max_digits = 3).
  */
-static size_t pretoken_len(const uint32_t *c, size_t n, size_t i) {
+static size_t pretoken_len(const uint32_t *c, size_t n, size_t i, size_t max_digits) {
     uint32_t c0 = c[i];
     if (c0 == '\'' && i + 1 < n) {
         uint32_t a = fold_ascii(c[i + 1]);
@@ -335,7 +339,11 @@ static size_t pretoken_len(const uint32_t *c, size_t n, size_t i) {
         while (j < n && is_letter(c[j])) j++;
         return j - i;
     }
-    if (is_number(c0)) return 1;
+    if (is_number(c0)) {
+        j = i + 1;
+        while (j < n && j - i < max_digits && is_number(c[j])) j++;
+        return j - i;
+    }
 
     j = i + (c0 == ' ');
     if (j < n && !is_space(c[j]) && !is_letter(c[j]) && !is_number(c[j])) {
@@ -452,8 +460,23 @@ static void try_push(const tok_t *t, bpe_scratch_t *s, size_t *hn, int32_t pos) 
 }
 
 /* Merges the byte tokens of one pre-token by rank (lowest first, leftmost on ties). */
+static uint64_t hash_bytes(const char *p, uint64_t n);
+
+static int32_t word_id(const tok_t *t, const uint8_t *bytes, size_t nb) {
+    for (uint64_t h = hash_bytes((const char *)bytes, nb) & t->word_mask;; h = (h + 1) & t->word_mask) {
+        int32_t id = t->word_slot[h];
+        if (id < 0 || (t->len[id] == nb && memcmp(t->arena + t->off[id], bytes, nb) == 0)) return id;
+    }
+}
+
 static void bpe(const tok_t *t, const uint8_t *bytes, size_t nb, bpe_scratch_t *s,
                 int32_t *out, size_t max_out, size_t *count) {
+    int32_t whole = t->word_slot && nb > 1 ? word_id(t, bytes, nb) : -1;
+    if (whole >= 0) {
+        if (*count < max_out) out[*count] = whole;
+        (*count)++;
+        return;
+    }
     if (nb == 1) {
         if (*count < max_out) out[*count] = t->byte_id[bytes[0]];
         (*count)++;
@@ -544,11 +567,11 @@ static int encode_plain(const tok_t *t, const uint8_t *text, size_t len, int32_t
         size_t n = utf8_decode(text, len, cps);
         /* Qwen2's tokenizer NFC-normalizes; DeepSeek-Coder's has no normalizer. */
         if (t->pre == PRE_QWEN2) n = nfc(cps, n, tmp);
-        else deepseek_cuts(cps, n, cut);
+        else if (t->pre == PRE_DEEPSEEK_CODER) deepseek_cuts(cps, n, cut);
         for (size_t i = 0; i < n && ok;) {
             size_t k, nb = 0;
-            if (t->pre == PRE_QWEN2) {
-                k = pretoken_len(cps, n, i);
+            if (t->pre != PRE_DEEPSEEK_CODER) {
+                k = pretoken_len(cps, n, i, t->pre == PRE_GLM4 ? 3 : 1);
             } else {
                 k = 1;
                 while (!cut[i + k]) k++;
@@ -668,8 +691,9 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
     int pre_kind;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "qwen2")) pre_kind = PRE_QWEN2;
     else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) pre_kind = PRE_DEEPSEEK_CODER;
+    else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "glm4")) pre_kind = PRE_GLM4;
     else {
-        set_err(err, errlen, "unsupported pre-tokenizer (supported: \"qwen2\", \"deepseek-coder\")");
+        set_err(err, errlen, "unsupported pre-tokenizer (supported: \"qwen2\", \"deepseek-coder\", \"glm4\")");
         return NULL;
     }
     const gguf_kv_t *tk = gguf_find_kv(g, "tokenizer.ggml.tokens");
@@ -801,6 +825,22 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
     free(cat);
     free(map.slot);
 
+    if (t->pre == PRE_GLM4) {
+        t->word_mask = pow2_at_least((uint64_t)nv * 2) - 1;
+        t->word_slot = malloc(sizeof(int32_t) * (t->word_mask + 1));
+        if (!t->word_slot) goto oom;
+        memset(t->word_slot, 0xFF, sizeof(int32_t) * (t->word_mask + 1));
+        /* First id wins for duplicate strings, as in the load-time map. */
+        for (int32_t i = 0; i < nv; i++) {
+            if (t->type[i] != TOKEN_NORMAL) continue;
+            const uint8_t *w = (const uint8_t *)t->arena + t->off[i];
+            if (word_id(t, w, t->len[i]) >= 0) continue;
+            uint64_t h = hash_bytes((const char *)w, t->len[i]) & t->word_mask;
+            while (t->word_slot[h] >= 0) h = (h + 1) & t->word_mask;
+            t->word_slot[h] = i;
+        }
+    }
+
     for (int32_t i = 0; i < nv; i++) t->n_added += t->type[i] == TOKEN_CONTROL || t->type[i] == TOKEN_USER_DEFINED;
     t->added = malloc(sizeof(added_t) * (size_t)(t->n_added ? t->n_added : 1));
     if (!t->added) goto oom;
@@ -834,6 +874,7 @@ void tok_free(tok_t *t) {
     free(t->type);
     free(t->merges);
     free(t->added);
+    free(t->word_slot);
     free(t);
 }
 

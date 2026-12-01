@@ -8,10 +8,11 @@
 
 /*
  * Byte-level BPE tokenizer for GGUF files with tokenizer.ggml.model "gpt2"
- * and pre-tokenizer "qwen2" or "deepseek-coder". Matches the Hugging Face
- * tokenizer: added tokens are matched on the raw text, the rest is
+ * and pre-tokenizer "qwen2", "deepseek-coder" or "glm4". Matches the Hugging
+ * Face tokenizer: added tokens are matched on the raw text, the rest is
  * NFC-normalized (qwen2 only), split by the model's pre-tokenizer,
- * byte-mapped and merged by rank. Invalid UTF-8 is kept as raw bytes. The
+ * byte-mapped and merged by rank (glm4 first emits pre-tokens that are
+ * whole vocabulary entries, Hugging Face's ignore_merges). Invalid UTF-8 is kept as raw bytes. The
  * tokenizer copies what it needs, so the gguf_t may be closed after tok_load.
  */
 typedef struct tok tok_t;

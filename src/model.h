@@ -8,7 +8,7 @@
 
 /* A 2-D weight matrix in GGUF layout: rows of `cols` elements (ne[0] = cols, ne[1] = rows). */
 typedef struct {
-    uint32_t type; /* GGUF_TYPE_Q4_0, GGUF_TYPE_Q8_0 or GGUF_TYPE_Q6_K */
+    uint32_t type; /* GGUF_TYPE_Q4_0, Q4_1, Q8_0 or Q6_K */
     const void *data;
     int rows, cols;
 } nc_weight_t;
@@ -17,6 +17,8 @@ typedef struct {
     const float *attn_norm, *ffn_norm;
     nc_weight_t wq, wk, wv, wo, w_gate, w_up, w_down;
     const float *bq, *bk, *bv;
+    const float *attn_post_norm, *ffn_post_norm; /* GLM-4: norms on the attention / MLP outputs, else NULL */
+    int fused_gate_up; /* w_up holds [gate; up] (2 * d_ff rows) and w_gate is unused */
 } nc_layer_t;
 
 typedef struct {
@@ -31,7 +33,7 @@ typedef struct {
     gguf_t *gguf;
 } nc_model_t;
 
-/* Loads a qwen2 or llama architecture GGUF; shapes and types are validated against the hyperparameters. */
+/* Loads a qwen2, llama or glm4 architecture GGUF; shapes and types are validated against the hyperparameters. */
 nc_model_t *nc_model_load(const char *path, char *err, size_t errlen);
 void nc_model_free(nc_model_t *m);
 

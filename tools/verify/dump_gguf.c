@@ -9,6 +9,7 @@
 #include "kernels/q4q8.h"
 #include "kernels/q6k.h"
 #include "kernels/q8q8.h"
+#include "kernels/q41.h"
 
 static void hex(FILE *f, const char *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) fprintf(f, "%02x", (unsigned char)p[i]); }
 static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
@@ -48,7 +49,7 @@ int main(int argc, char **argv) {
   for (uint32_t t = 0; t < 40; t++) if (gguf_type_block(t)) fprintf(f, "%u\t%u\t%u\n", t, gguf_type_block(t), gguf_type_bytes(t));
   fclose(f);
 
-  /* Matvec on real weights (Q4_0, Q8_0, Q6_K), every available kernel path: every 2-D Q4_0 tensor of layer 0 and the last layer, plus token_embd. */
+  /* Matvec on real weights (Q4_0, Q4_1, Q8_0, Q6_K), every available kernel path: every 2-D Q4_0 tensor of layer 0 and the last layer, plus token_embd. */
   q4_pool_t *pool = q4_pool_create(4);
   uint64_t nl = 0; gguf_str_t arch;
   char key[256];
@@ -57,7 +58,7 @@ int main(int argc, char **argv) {
   snprintf(path, sizeof path, "%s/matvec.txt", argv[2]); FILE *man = fopen(path, "w");
   for (uint64_t i = 0; i < g->n_tensors; i++) {
     const gguf_tensor_t *t = &g->tensors[i];
-    int pick = (t->type == GGUF_TYPE_Q4_0 || t->type == GGUF_TYPE_Q8_0 || t->type == GGUF_TYPE_Q6_K) && t->n_dims == 2 &&
+    int pick = (t->type == GGUF_TYPE_Q4_0 || t->type == GGUF_TYPE_Q4_1 || t->type == GGUF_TYPE_Q8_0 || t->type == GGUF_TYPE_Q6_K) && t->n_dims == 2 &&
                (!strncmp(t->name.ptr, "blk.0.", 6) || !strncmp(t->name.ptr, last, strlen(last)) || gguf_str_eq(t->name, "token_embd.weight") || gguf_str_eq(t->name, "output.weight"));
     if (!pick) continue;
     int cols = (int)t->ne[0], rows = (int)t->ne[1];
@@ -68,6 +69,10 @@ int main(int argc, char **argv) {
       q6kf_matmul_neon(t->data, rows, cols, x, 1, y, pool);
       q8_quantize_neon(x, 1, cols, xq);
       q6k8_matmul_neon(t->data, rows, cols, xq, 1, y + rows, pool);
+    } else if (t->type == GGUF_TYPE_Q4_1) {
+      q41f_matmul_neon(t->data, rows, cols, x, 1, y, pool);
+      q8_quantize_neon(x, 1, cols, xq);
+      q41q8_matmul_neon(t->data, rows, cols, xq, 1, y + rows, pool);
     } else if (t->type == GGUF_TYPE_Q8_0) {
       q8f_matmul_neon(t->data, rows, cols, x, 1, y, pool);
       q8_quantize_neon(x, 1, cols, xq);
