@@ -11,7 +11,7 @@ typedef struct {
     uint32_t type; /* GGUF_TYPE_Q4_0, Q4_1, Q8_0 or Q6_K */
     const void *data;
     int rows, cols;
-    void *packed; /* Q4_0 repacked for the int8 kernels (see kernels/q4x4.h), or NULL */
+    void *packed; /* same bytes as data once repacked in place for the int8 kernels (kernels/q4x4.h), else NULL */
 } nc_weight_t;
 
 typedef struct {
@@ -32,6 +32,7 @@ typedef struct {
     const float *output_norm;
     nc_layer_t *layers;
     gguf_t *gguf;
+    int repacked; /* set by the first int8 context; precise contexts then need a fresh load */
 } nc_model_t;
 
 /* Loads a qwen2, llama or glm4 architecture GGUF; shapes and types are validated against the hyperparameters. */
@@ -43,8 +44,9 @@ typedef struct nc_ctx nc_ctx_t;
 /*
  * Inference state: KV cache for n_ctx positions, scratch buffers, worker pool.
  * precise = 1 keeps activations in fp32 for every matmul (slower, no int8 rounding).
- * The first int8 context repacks the model's Q4_0 matrices in place of their
- * file pages, so contexts must not be created concurrently on one model.
+ * The first int8 context repacks the model's Q4_0/Q8_0 matrices in place (in
+ * private copies of the file pages), after which precise contexts on the same
+ * model are refused; contexts must not be created concurrently on one model.
  */
 nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,
                         size_t errlen);
@@ -60,5 +62,9 @@ int nc_eval(nc_ctx_t *c, const int32_t *tokens, int n, int all_logits);
 const float *nc_logits(const nc_ctx_t *c);
 int nc_pos(const nc_ctx_t *c);
 void nc_reset(nc_ctx_t *c);
+/* Forgets everything after position pos (pos <= nc_pos); later evals overwrite those cache entries. */
+void nc_truncate(nc_ctx_t *c, int pos);
+int nc_ctx_size(const nc_ctx_t *c);
+const nc_model_t *nc_ctx_model(const nc_ctx_t *c);
 
 #endif

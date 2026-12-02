@@ -9,6 +9,7 @@
 #include "../src/kernels/q4_dot.h"
 #include "../src/kernels/q8q8.h"
 #include "../src/model.h"
+#include "../src/spec.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -99,8 +100,8 @@ static void add_matrix(const char *name, uint32_t type, uint64_t cols, uint64_t 
     }
 }
 
-static void build_tensors(void) {
-    srand(77);
+static void build_tensors_seed(unsigned seed) {
+    srand(seed);
     n_tensors = 0;
     add_matrix("token_embd.weight", 2, D, V);
     add_matrix("output.weight", 8, D, V);
@@ -123,6 +124,8 @@ static void build_tensors(void) {
 #undef T
     }
 }
+
+static void build_tensors(void) { build_tensors_seed(77); }
 
 /* Writes a GGUF file; `skip`/`override` let callers produce broken variants. */
 /* RoPE settings for the next write_model and for the reference: 0 = omit the key. */
@@ -368,8 +371,10 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     w_rope_factor = 0;
     char err[256];
     nc_model_t *m = nc_model_load(path, err, sizeof(err));
-    EXPECT(m != NULL, "%s load: %s", arch, err);
-    if (!m) return;
+    /* int8 contexts repack the model in place, so precise runs use their own load. */
+    nc_model_t *mp = nc_model_load(path, err, sizeof(err));
+    EXPECT(m != NULL && mp != NULL, "%s load: %s", arch, err);
+    if (!m || !mp) return;
     EXPECT(m->n_layer == L && m->d_model == D && m->n_head == H && m->n_head_kv == HKV &&
                m->head_dim == HD && m->n_vocab == V && m->output.type == 8,
            "hyperparameters");
@@ -383,7 +388,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
 
     float *base[2];
     for (int precise = 0; precise <= 1; precise++) {
-        base[precise] = run(m, ids, N, 4, precise, 0);
+        base[precise] = run(precise ? mp : m, ids, N, 4, precise, 0);
         double e = rel_rms(base[precise], ref, (size_t)N * V);
         double limit = precise ? 1e-5 : 5e-2;
         EXPECT(e < limit, "%s vs double reference: rel RMS %.2e (limit %.0e)", precise ? "precise" : "int8", e, limit);
@@ -392,7 +397,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
         for (int ti = 0; ti < 4; ti++)
             for (int obo = 0; obo <= 1; obo++) {
                 if ((threads[ti] == 4 && !obo) || (!full && threads[ti] != 4)) continue;
-                float *o = run(m, ids, N, threads[ti], precise, obo);
+                float *o = run(precise ? mp : m, ids, N, threads[ti], precise, obo);
                 EXPECT(!memcmp(o, base[precise], sizeof(float) * N * V),
                        "%s, %d threads, %s: not bitwise equal to batched 4-thread run",
                        precise ? "precise" : "int8", threads[ti], obo ? "one token at a time" : "batched");
@@ -405,6 +410,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
         free(base[1]);
         free(ref);
         nc_model_free(m);
+        nc_model_free(mp);
         unlink(path);
         free(path);
         return;
@@ -426,12 +432,95 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
            "reset then re-evaluating gives identical logits");
     nc_ctx_free(c);
 
+    char perr[256] = "";
+    nc_ctx_t *pc = nc_ctx_create(m, 16, 2, 1, perr, sizeof(perr));
+    EXPECT(!pc && strstr(perr, "repacked"), "precise context on a repacked model must be refused (got '%s')", perr);
+    nc_ctx_free(pc);
+
     free(base[0]);
     free(base[1]);
     free(ref);
     nc_model_free(m);
+    nc_model_free(mp);
     unlink(path);
     free(path);
+}
+
+typedef struct {
+    int32_t ids[256];
+    int n;
+} collect_t;
+
+static int collect(void *user, int32_t id) {
+    collect_t *c = user;
+    if (c->n < 256) c->ids[c->n++] = id;
+    return 0;
+}
+
+static int32_t argmax_v(const float *v) {
+    int32_t b = 0;
+    for (int i = 1; i < V; i++)
+        if (v[i] > v[b]) b = i;
+    return b;
+}
+
+/* Greedy decoding of the target, one token at a time: the result speculative decoding must reproduce. */
+static int greedy_ref(nc_model_t *m, const int32_t *prompt, int np, int n_ctx, int max, int32_t *out) {
+    char err[256];
+    nc_ctx_t *c = nc_ctx_create(m, n_ctx, 2, 0, err, sizeof(err));
+    int n = 0;
+    if (c && !nc_eval(c, prompt, np, 0)) {
+        while (n < max) {
+            int32_t id = argmax_v(nc_logits(c));
+            out[n++] = id;
+            if (n == max || nc_pos(c) >= n_ctx || nc_eval(c, &id, 1, 0)) break;
+        }
+    }
+    nc_ctx_free(c);
+    return n;
+}
+
+static void check_speculative(void) {
+    build_tensors_seed(77);
+    char *tp = write_model("qwen2", NULL, NULL, 999, 0, H);
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    build_tensors_seed(1234); /* a different model with the same vocabulary: proposals are often rejected */
+    char *dp = write_model("qwen2", NULL, NULL, 999, 0, H);
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    char err[256];
+    nc_model_t *tm = nc_model_load(tp, err, sizeof(err)), *dm = nc_model_load(dp, err, sizeof(err));
+    EXPECT(tm && dm, "speculative: load models: %s", err);
+    if (!tm || !dm) return;
+    const int32_t prompt[5] = {3, 17, 42, 5, 88};
+    const struct { int n_ctx, max, k, self; } cases[] = {
+        {128, 60, 4, 0}, {128, 60, 1, 0}, {128, 60, 7, 0}, {128, 60, 4, 1}, {24, 40, 6, 0}, {12, 40, 5, 1}};
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        int32_t ref[256];
+        int nref = greedy_ref(tm, prompt, 5, cases[ci].n_ctx, cases[ci].max, ref);
+        nc_ctx_t *tc = nc_ctx_create(tm, cases[ci].n_ctx, 3, 0, err, sizeof(err));
+        nc_ctx_t *dc = nc_ctx_create(cases[ci].self ? tm : dm, cases[ci].n_ctx, 2, 0, err, sizeof(err));
+        collect_t got = {{0}, 0};
+        nc_spec_stats_t st;
+        int n = -2;
+        if (tc && dc && !nc_eval(tc, prompt, 5, 0) && !nc_eval(dc, prompt, 5, 0))
+            n = nc_spec_generate(tc, dc, cases[ci].k, cases[ci].max, NULL, 0, collect, &got, &st);
+        EXPECT(n == nref && got.n == nref && !memcmp(got.ids, ref, sizeof(int32_t) * (size_t)nref),
+               "speculative (n_ctx %d, k %d, %s draft): %d tokens vs %d greedy, or different tokens",
+               cases[ci].n_ctx, cases[ci].k, cases[ci].self ? "same-model" : "other-model", n, nref);
+        if (cases[ci].self && st.proposed)
+            EXPECT(st.accepted == st.proposed, "same-model draft: %d of %d accepted", st.accepted, st.proposed);
+        printf("speculative n_ctx %-3d k=%d %-11s draft: %d tokens, %d of %d proposals accepted, identical to greedy: %s\n",
+               cases[ci].n_ctx, cases[ci].k, cases[ci].self ? "same-model" : "other-model", n, st.accepted, st.proposed,
+               n == nref && !memcmp(got.ids, ref, sizeof(int32_t) * (size_t)nref) ? "yes" : "NO");
+        nc_ctx_free(tc);
+        nc_ctx_free(dc);
+    }
+    nc_model_free(tm);
+    nc_model_free(dm);
+    unlink(tp);
+    unlink(dp);
+    free(tp);
+    free(dp);
 }
 
 int main(void) {
@@ -448,6 +537,7 @@ int main(void) {
     expect_load_error("head counts", write_model("qwen2", NULL, NULL, 999, 0, 3), "head counts");
 
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    check_speculative();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

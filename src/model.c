@@ -235,8 +235,6 @@ static nc_weight_t *model_weights(nc_model_t *m, int i) {
 
 void nc_model_free(nc_model_t *m) {
     if (!m) return;
-    for (int i = 0; m->layers && i < 7 * m->n_layer; i++) free(model_weights(m, i)->packed);
-    if (m->output.packed && m->output.data != m->tok_embd.data) free(m->output.packed);
     free(m->layers);
     gguf_close(m->gguf);
     free(m);
@@ -263,42 +261,58 @@ struct nc_ctx {
 
 typedef struct {
     const nc_weight_t *w;
-    atomic_int next;
+    atomic_int next, failed;
 } repack_job_t;
 
-/* Repacks row groups in chunks so all pool threads share the copy. */
+/*
+ * Repacks 4-row groups in place: the repacked layout has exactly the size of
+ * the original (4 x 18 or 4 x 34 bytes per block column), so each group is
+ * copied to a small buffer and written back interleaved. The written pages
+ * become private copies of the file mapping, so memory holds one copy.
+ */
 static void repack_worker(void *arg, int ith, int nth) {
     (void)ith;
     (void)nth;
     repack_job_t *j = arg;
-    const int chunk = 256;
-    for (;;) {
-        int r0 = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
-        if (r0 >= j->w->rows) return;
-        int r1 = r0 + chunk < j->w->rows ? r0 + chunk : j->w->rows;
-        if (j->w->type == GGUF_TYPE_Q4_0) q4x4_repack(j->w->data, j->w->rows, j->w->cols, j->w->packed, r0, r1);
-        else q8x4_repack(j->w->data, j->w->rows, j->w->cols, j->w->packed, r0, r1);
+    const nc_weight_t *w = j->w;
+    int nb = w->cols / 32, q4 = w->type == GGUF_TYPE_Q4_0;
+    size_t group = (q4 ? sizeof(q4_block_t) : sizeof(q8_0_block_t)) * 4 * (size_t)nb;
+    void *tmp = malloc(group);
+    if (!tmp) {
+        atomic_store(&j->failed, 1);
+        return;
     }
+    const int chunk = 16;
+    for (;;) {
+        int g0 = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (g0 >= w->rows / 4) break;
+        int g1 = g0 + chunk < w->rows / 4 ? g0 + chunk : w->rows / 4;
+        for (int g = g0; g < g1; g++) {
+            unsigned char *p = (unsigned char *)w->packed + (size_t)g * group;
+            memcpy(tmp, p, group);
+            if (q4) q4x4_repack(tmp, 4, w->cols, (q4x4_block_t *)p, 0, 4);
+            else q8x4_repack(tmp, 4, w->cols, (q8x4_block_t *)p, 0, 4);
+        }
+    }
+    free(tmp);
 }
 
-/*
- * Gives Q4_0 matrices a 4-row interleaved copy for the int8 kernels and lets
- * the kernel drop the original file pages (they reload on demand if the fp32
- * path needs them). Returns 0 on allocation failure.
- */
+/* Repacks a Q4_0 / Q8_0 matrix (rows a multiple of 4) for the int8 kernels. Returns 0 on failure. */
 static int pack_weight(nc_weight_t *w, q4_pool_t *pool) {
     if (w->packed || (w->type != GGUF_TYPE_Q4_0 && w->type != GGUF_TYPE_Q8_0) || w->rows % 4) return 1;
-    w->packed = malloc(w->type == GGUF_TYPE_Q4_0 ? q4x4_bytes(w->rows, w->cols) : q8x4_bytes(w->rows, w->cols));
-    if (!w->packed) return 0;
-    repack_job_t job = {w, 0};
-    atomic_init(&job.next, 0);
-    q4_pool_run(pool, repack_worker, &job);
-    long page = sysconf(_SC_PAGESIZE);
-    uintptr_t a = ((uintptr_t)w->data + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
     size_t block = w->type == GGUF_TYPE_Q4_0 ? sizeof(q4_block_t) : sizeof(q8_0_block_t);
-    uintptr_t e = ((uintptr_t)w->data + block * (size_t)w->rows * (size_t)(w->cols / 32)) & ~((uintptr_t)page - 1);
-    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);
-    return 1;
+    size_t bytes = block * (size_t)w->rows * (size_t)(w->cols / 32);
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t a = (uintptr_t)w->data & ~((uintptr_t)page - 1);
+    uintptr_t e = ((uintptr_t)w->data + bytes + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+    /* The mapping is private, so writes never reach the file. */
+    if (mprotect((void *)a, e - a, PROT_READ | PROT_WRITE)) return 0;
+    w->packed = (void *)w->data;
+    repack_job_t job = {w, 0, 0};
+    atomic_init(&job.next, 0);
+    atomic_init(&job.failed, 0);
+    q4_pool_run(pool, repack_worker, &job);
+    return !atomic_load(&job.failed);
 }
 
 nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,
@@ -357,8 +371,14 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
             c->rope_sin[(size_t)pos * half + i] = sinf(theta);
         }
     }
+    if (precise && m->repacked) {
+        set_err(err, errlen, "this model was repacked for int8 contexts; load it again for a precise one");
+        nc_ctx_free(c);
+        return NULL;
+    }
     if (!precise) {
         nc_model_t *mm = (nc_model_t *)m;
+        mm->repacked = 1;
         int ok = 1;
         for (int i = 0; ok && i < 7 * m->n_layer; i++) ok = pack_weight(model_weights(mm, i), c->pool);
         if (ok && m->output.data != m->tok_embd.data) ok = pack_weight(&mm->output, c->pool);
@@ -384,6 +404,11 @@ void nc_ctx_free(nc_ctx_t *c) {
 const float *nc_logits(const nc_ctx_t *c) { return c->logits; }
 int nc_pos(const nc_ctx_t *c) { return c->pos; }
 void nc_reset(nc_ctx_t *c) { c->pos = 0; }
+void nc_truncate(nc_ctx_t *c, int pos) {
+    if (pos >= 0 && pos < c->pos) c->pos = pos;
+}
+int nc_ctx_size(const nc_ctx_t *c) { return c->n_ctx; }
+const nc_model_t *nc_ctx_model(const nc_ctx_t *c) { return c->m; }
 
 static float dot_f32(const float *a, const float *b, int n) {
     float32x4_t s0 = vdupq_n_f32(0), s1 = vdupq_n_f32(0);

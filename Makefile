@@ -31,14 +31,14 @@ bench_model: $(KERNELS) $(HEADERS) bench/bench_model.c
 test_tokenizer: $(KERNELS) $(HEADERS) tests/test_tokenizer.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_tokenizer.c $(LDFLAGS)
 
-APP = src/sample.c src/json.c src/http.c src/server.c src/chat.c
-APP_H = src/sample.h src/json.h src/http.h src/server.h src/chat.h
+APP = src/sample.c src/json.c src/http.c src/server.c src/chat.c src/spec.c
+APP_H = src/sample.h src/json.h src/http.h src/server.h src/chat.h src/spec.h
 
 neoncoder: $(KERNELS) $(HEADERS) $(APP) $(APP_H) src/main.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) $(APP) src/main.c $(LDFLAGS)
 
-test_model: $(KERNELS) $(HEADERS) tests/test_model.c
-	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_model.c $(LDFLAGS)
+test_model: $(KERNELS) $(HEADERS) tests/test_model.c src/spec.c src/spec.h
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/spec.c tests/test_model.c $(LDFLAGS)
 
 test_server: src/json.c src/http.c src/json.h src/http.h tests/test_server.c
 	$(CC) $(CFLAGS) -o $@ src/json.c src/http.c tests/test_server.c $(LDFLAGS)
