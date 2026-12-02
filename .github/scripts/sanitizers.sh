@@ -13,6 +13,7 @@ trap 'rm -rf "$OUT"' EXIT
 srcs() {
     case $1 in
         test_server) echo "src/json.c src/http.c" ;;
+        test_model) echo "$KERNELS src/spec.c" ;;
         *) echo "$KERNELS" ;;
     esac
 }

@@ -38,6 +38,25 @@ git clone https://github.com/Kadasiddha/neoncoder && cd neoncoder && make
 ./neoncoder serve -m qwen2.5-coder-7b-instruct-q4_0.gguf    # OpenAI-compatible API on 127.0.0.1:8080
 ```
 
+## Advantages over llama.cpp
+
+Measured on a MacBook Air M1, 16 GB (details below):
+
+- **Half the memory:** peak RSS is 44-57% of llama.cpp's (7B: 4.15 GB vs
+  8.72 GB), because the weights are memory-mapped and repacked in place.
+- **Faster start-up:** 7B loads in 0.69 s vs 1.64 s.
+- **Exact mode:** `--precise` matches a float64 reference ~10,000x more
+  closely than either engine's default int8 path.
+- **Faster on Q8_0:** DeepSeek-Coder-1.3B runs at 113% (prompt) and 102%
+  (generation) of llama.cpp's speed.
+- **Speculative decoding:** with a 0.5B draft the 7B runs 1.7-1.8x faster on
+  code, on par with llama.cpp's own (ahead on 2 of 4 prompts).
+- **Tiny and dependency-free:** ~7,000 lines of C11, `make` in ~3 s, a
+  0.2 MB binary, no libraries beyond libc.
+
+llama.cpp remains the better choice for GPU acceleration, wider model and
+quantization support, and the fastest prompt processing on Q4_0 models.
+
 ## neoncoder vs llama.cpp
 
 > Measured on a **MacBook Air (M1, 2020), 16 GB memory, 512 GB SSD**,
@@ -76,10 +95,9 @@ on 5 prompts):
 - Generation speed is 92-102% of llama.cpp; prompt processing is
   80-113%. llama.cpp's batched kernels are still faster on most models.
 - Speculative decoding (`--draft` with the 0.5B model) makes the 7B generate
-  1.2-1.4x faster on code, with output identical to plain greedy.
-  llama.cpp's own speculative decoding, run the same way, is within about
-  10% of neoncoder's on every prompt tested (ahead on two, behind on one, even
-  on one).
+  1.7-1.8x faster on code and 1.25x on prose, with output identical to plain
+  greedy. Against llama.cpp's own speculative decoding, run the same way,
+  neoncoder is ahead on 2 of 4 prompts, even on 1 and 5% behind on 1.
 - neoncoder memory-maps the file and repacks the int8 matrices in place at
   start-up (load time includes this), keeping one copy of the weights:
   peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B); load 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.

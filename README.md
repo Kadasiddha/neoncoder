@@ -31,6 +31,48 @@ Other NEON inference engines (llama.cpp, PicoLM, axon-infer) are used as
 yardsticks for accuracy and performance, not as sources: no code is copied
 from them.
 
+## Advantages over llama.cpp
+
+Measured on a MacBook Air M1 (16 GB); details and raw numbers are in
+[neoncoder vs llama.cpp](#neoncoder-vs-llamacpp).
+
+| | neoncoder | llama.cpp (b12845, CPU) |
+|---|---|---|
+| Peak memory, Qwen2.5-Coder-7B | **4.15 GB** | 8.72 GB |
+| Peak memory, all 6 models tested | **44-57% of llama.cpp's** | 100% |
+| Load time, 7B / GLM-4-9B | **0.69 s / 2.04 s** | 1.64 s / 4.23 s |
+| Closeness to exact math (`--precise`) | **~10,000x closer** (KL ~1e-12) | int8/fp16 rounding only (KL ~1e-3 to 1e-4) |
+| DeepSeek-Coder-1.3B (Q8_0) speed | **113% prompt, 102% generation** | 100% |
+| 7B with a 0.5B draft (speculative), 4 prompts | **ahead on 2, even on 1**, 5% behind on 1 | |
+| Code size | **~7,000 lines of C11** | ~615,000 lines (all backends) |
+| Dependencies / build | **none; `make` in ~3 s, 0.2 MB binary** | CMake, C++17; ~20 MB of libraries |
+
+- **Half the memory.** neoncoder memory-maps the GGUF file and repacks the
+  weights in place, so only one copy of the weights is ever in RAM. On a
+  16 GB laptop that is the difference between a 7B model plus your editor,
+  browser and compiler fitting comfortably or pushing the machine into swap.
+- **A mode that is exact, not just close.** `--precise` keeps activations in
+  fp32 and matches a float64 reference to ~1e-6. Useful when you need to
+  know a wrong answer is the model's fault, not the engine's.
+- **Deterministic by construction.** Batched and token-by-token evaluation
+  give bitwise-identical logits, so speculative decoding (`--draft`) is
+  guaranteed to produce exactly the plain greedy output; the test suite
+  checks this.
+- **Speculative decoding that never hurts much.** The draft stops proposing
+  when it is unsure, so prose answers still gain (1.25x) instead of slowing
+  down, while code gets 1.7-1.8x.
+- **Small enough to read.** Every kernel is hand-written NEON with a scalar
+  reference and a test, in a codebase one person can audit in an afternoon.
+- **Drop-in for coding tools.** `neoncoder serve` speaks the OpenAI API, so
+  Aider, Continue and OpenAI SDKs can use it as a local backend.
+
+**When llama.cpp is the better choice:** you want GPU (Metal/CUDA)
+acceleration, model families or quantization formats neoncoder doesn't
+support (it covers Qwen2/2.5, Llama-architecture models such as
+DeepSeek-Coder, and GLM-4 in Q4_0, Q4_1, Q8_0 and Q6_K), or the fastest
+prompt processing on Q4_0 models, where llama.cpp is still 4-20% faster.
+Single-token generation is within 2-8% either way.
+
 ## Target model
 
 [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct)
@@ -152,17 +194,29 @@ by token on 5 prompts (both engines tokenized every prompt identically):
 
 ### Speculative decoding
 
-Qwen2.5-Coder-7B with Qwen2.5-Coder-0.5B as the draft (`--draft-n 4`),
+Qwen2.5-Coder-7B with Qwen2.5-Coder-0.5B as the draft (`--draft-n 4`, `--draft-p 0.7`),
 greedy, 4 chat prompts, 128 tokens each, tok/s (best of 3):
 
-| Prompt | neoncoder plain | neoncoder + draft | llama.cpp + draft | Draft tokens accepted (neoncoder) | Same text as plain greedy |
-|---|---|---|---|---|---|
-| C: reverse a string | 13.4 | 16.4 | 16.5 | 97 / 128 | yes |
-| Explain a mutex (prose) | 13.2 | 9.2 | 9.8 | 26 / 64 | yes |
-| Python: is_prime | 13.3 | 17.2 | 19.1 | 102 / 116 | yes |
-| bash: count lines | 13.3 | 18.1 | 17.4 | 99 / 124 | yes |
+| Prompt | neoncoder plain | neoncoder + draft | llama.cpp + draft | Same text as plain greedy |
+|---|---|---|---|---|
+| C: reverse a string | 13.1 | 24.0 | 24.0 | yes |
+| Explain a mutex (prose) | 13.0 | 16.2 | 14.6 | yes |
+| Python: is_prime | 12.9 | 22.7 | 23.8 | yes |
+| bash: count lines | 12.9 | 22.5 | 20.8 | yes |
 
-llama.cpp also has speculative decoding. Run with the same draft model, k, prompt bytes and thread count (`llama-speculative-simple --spec-type draft-simple --spec-draft-n-max 4`), alternating engines, best of 3: the two are within about 10% of each other on every prompt (neoncoder 4% ahead on the bash prompt, even on C, 6% and 10% behind on the mutex and Python prompts). Both engines generated the same text.
+llama.cpp also has speculative decoding. Both engines ran with the same
+draft model, at most 4 proposals per step, the same prompt bytes and 4
+threads (`llama-speculative-simple --spec-type draft-simple
+--spec-draft-n-max 4`), each as a fresh process, alternating engines, best
+of 3. neoncoder is ahead on the prose and bash prompts, even on C and 5%
+behind on Python. Both engines generated the same text.
+
+neoncoder's draft stops proposing as soon as it is unsure (`--draft-p`,
+default 0.7: its top token's probability). Without that, prose answers,
+which the draft predicts poorly, gained nothing from drafting. Measured with
+both models loaded once (`bench_spec`), over all 4 prompts: plain 13.0
+tok/s, always propose 4 tokens 19.8, stop when unsure 20.0, and on the
+prose prompt 13.2 vs 14.9.
 
 **What this shows**
 
@@ -170,10 +224,9 @@ llama.cpp also has speculative decoding. Run with the same draft model, k, promp
   Single-token generation is bound by memory bandwidth, and neoncoder's matvec reaches about 54 GB/s of the M1's ~68 GB/s; on DeepSeek-Coder's Q8_0 weights it is slightly faster than llama.cpp.
 - **Prompt processing:** 80-113% of llama.cpp. Weights are repacked into 4-row groups at load so one int8 dot-product kernel serves 4 rows x up to 8 tokens from registers; DeepSeek-Coder (Q8_0) is faster than llama.cpp, the Q4_0 models 80-96%. llama.cpp's
   batched kernels are still faster on most models.
-- **Speculative decoding** makes the 7B generate 1.2-1.4x faster on
-  code with identical output (it is slower on short prose answers, where the
-  draft guesses poorly). llama.cpp's speculative decoding gives about the
-  same speed-up, so the two engines stay close.
+- **Speculative decoding** makes the 7B generate 1.7-1.8x faster on
+  code and 1.25x on prose, with output identical to plain greedy decoding,
+  on par with llama.cpp's own speculative decoding (ahead on 2 of 4 prompts).
 - **Startup and memory:** neoncoder memory-maps the file and repacks the
   int8 matrices in place at start-up, so it holds one copy of the weights:
   peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B). Load time includes repacking: 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
@@ -343,7 +396,11 @@ on/off).
 ```
 
 The draft must be a smaller model with the same vocabulary (e.g. another
-size of the same family); it's checked at load. Greedy decoding only
+size of the same family); it's checked at load. `--draft-n` is the most
+tokens proposed per step; the draft stops early when its top token's
+probability is below `--draft-p` (default 0.7, `0` always proposes
+`--draft-n`). `bench_spec target.gguf draft.gguf` compares settings with
+both models loaded once. Greedy decoding only
 (`--temp 0`, the default); the output is exactly what the target alone would
 produce, and the last line reports how many drafted tokens were accepted.
 

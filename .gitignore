@@ -3,6 +3,7 @@
 .DS_Store
 bench_matmul
 bench_model
+bench_spec
 bench_q4_matmul
 gguf_inspect
 models/

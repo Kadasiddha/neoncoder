@@ -492,8 +492,11 @@ static void check_speculative(void) {
     EXPECT(tm && dm, "speculative: load models: %s", err);
     if (!tm || !dm) return;
     const int32_t prompt[5] = {3, 17, 42, 5, 88};
-    const struct { int n_ctx, max, k, self; } cases[] = {
-        {128, 60, 4, 0}, {128, 60, 1, 0}, {128, 60, 7, 0}, {128, 60, 4, 1}, {24, 40, 6, 0}, {12, 40, 5, 1}};
+    /* p_min > 0 makes the draft stop proposing early on some steps (0.99: on every step). */
+    const struct { int n_ctx, max, k, self; float p_min; } cases[] = {
+        {128, 60, 4, 0, 0}, {128, 60, 1, 0, 0}, {128, 60, 7, 0, 0}, {128, 60, 4, 1, 0}, {24, 40, 6, 0, 0},
+        {12, 40, 5, 1, 0}, {128, 60, 6, 1, 0.3f}, {128, 60, 6, 1, 0.9f}, {128, 60, 4, 0, 0.3f},
+        {24, 40, 6, 1, 0.3f}, {12, 40, 5, 1, 0.3f}, {128, 60, 4, 1, 0.99f}};
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
         int32_t ref[256];
         int nref = greedy_ref(tm, prompt, 5, cases[ci].n_ctx, cases[ci].max, ref);
@@ -503,14 +506,15 @@ static void check_speculative(void) {
         nc_spec_stats_t st;
         int n = -2;
         if (tc && dc && !nc_eval(tc, prompt, 5, 0) && !nc_eval(dc, prompt, 5, 0))
-            n = nc_spec_generate(tc, dc, cases[ci].k, cases[ci].max, NULL, 0, collect, &got, &st);
+            n = nc_spec_generate(tc, dc, cases[ci].k, cases[ci].p_min, cases[ci].max, NULL, 0, collect, &got, &st);
         EXPECT(n == nref && got.n == nref && !memcmp(got.ids, ref, sizeof(int32_t) * (size_t)nref),
                "speculative (n_ctx %d, k %d, %s draft): %d tokens vs %d greedy, or different tokens",
                cases[ci].n_ctx, cases[ci].k, cases[ci].self ? "same-model" : "other-model", n, nref);
         if (cases[ci].self && st.proposed)
             EXPECT(st.accepted == st.proposed, "same-model draft: %d of %d accepted", st.accepted, st.proposed);
-        printf("speculative n_ctx %-3d k=%d %-11s draft: %d tokens, %d of %d proposals accepted, identical to greedy: %s\n",
-               cases[ci].n_ctx, cases[ci].k, cases[ci].self ? "same-model" : "other-model", n, st.accepted, st.proposed,
+        printf("speculative n_ctx %-3d k=%d p_min %.3f %-11s draft: %d tokens, %d rounds, %d of %d proposals accepted, identical to greedy: %s\n",
+               cases[ci].n_ctx, cases[ci].k, cases[ci].p_min, cases[ci].self ? "same-model" : "other-model", n, st.rounds,
+               st.accepted, st.proposed,
                n == nref && !memcmp(got.ids, ref, sizeof(int32_t) * (size_t)nref) ? "yes" : "NO");
         nc_ctx_free(tc);
         nc_ctx_free(dc);

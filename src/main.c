@@ -57,7 +57,9 @@ static void usage(const char *argv0) {
             "  --ids        print generated token ids instead of text (prompt ids go to stderr)\n"
             "  --draft PATH speculative decoding with this smaller model of the same family\n"
             "               (greedy only; output is identical to decoding without it)\n"
-            "  --draft-n N  tokens the draft proposes per step (default 4)\n",
+            "  --draft-n N  most tokens the draft proposes per step (default 4)\n"
+            "  --draft-p P  the draft stops proposing when unsure: its top token's probability < P\n"
+            "               (default 0.7; 0 always proposes N)\n",
             argv0, argv0, argv0);
 }
 
@@ -117,6 +119,7 @@ int main(int argc, char **argv) {
 
     const char *model_path = NULL, *prompt = NULL, *prompt_file = NULL, *draft_path = NULL;
     int draft_n = 4;
+    float draft_p = 0.7f;
     const char *system_msg = NULL;
     int n_predict = 256, n_threads = 0, n_ctx = 4096, chat = 0, precise = 0, print_ids = 0;
     int top_k = 40;
@@ -142,6 +145,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ids")) print_ids = 1;
         else if (!strcmp(a, "--draft") && more) draft_path = argv[++i];
         else if (!strcmp(a, "--draft-n") && more) draft_n = atoi(argv[++i]);
+        else if (!strcmp(a, "--draft-p") && more) draft_p = strtof(argv[++i], NULL);
         else {
             usage(argv[0]);
             return 2;
@@ -230,13 +234,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\n");
     }
 
-    double t0 = now_sec();
-    if (nc_eval(ctx, ids, (int)n_prompt, 0)) {
-        fprintf(stderr, "error: evaluation failed\n");
-        return 1;
-    }
-    double t_prompt = now_sec() - t0;
-
+    /*
+     * The draft is loaded and fed the prompt before the target's prompt, so
+     * the target's first decode step runs right after its own prompt (loading
+     * in between stalled that step by most of a second).
+     */
     nc_model_t *dm = NULL;
     nc_ctx_t *dctx = NULL;
     if (draft_path && temp > 0.0f) {
@@ -258,12 +260,19 @@ int main(int argc, char **argv) {
         }
     }
 
+    double t0 = now_sec();
+    if (nc_eval(ctx, ids, (int)n_prompt, 0)) {
+        fprintf(stderr, "error: evaluation failed\n");
+        return 1;
+    }
+    double t_prompt = now_sec() - t0;
+
     out_t out = {tok, print_ids};
     int n_gen = 0;
     nc_spec_stats_t spec = {0, 0, 0};
     double t1 = now_sec();
     if (dctx) {
-        n_gen = nc_spec_generate(ctx, dctx, draft_n, n_predict, stop, n_stop, emit_token, &out, &spec);
+        n_gen = nc_spec_generate(ctx, dctx, draft_n, draft_p, n_predict, stop, n_stop, emit_token, &out, &spec);
         if (n_gen < 0) {
             fprintf(stderr, "\nerror: evaluation failed\n");
             return 1;

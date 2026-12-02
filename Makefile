@@ -6,7 +6,7 @@ CFLAGS ?= -O3 -Wall -Wextra -std=c11 $(ARCH)
 LDFLAGS += -lpthread -lm
 KERNELS = src/kernels/q4_dot_scalar.c src/kernels/q4_dot_neon.c src/kernels/q4_matmul.c src/kernels/q4q8.c src/kernels/q8q8.c src/kernels/q6k.c src/kernels/q41.c src/kernels/q4x4.c src/kernels/rowmm.c src/pool.c src/gguf.c src/model.c src/tokenizer.c
 HEADERS = src/kernels/q4_dot.h src/kernels/q4_matmul.h src/kernels/q4q8.h src/kernels/q8q8.h src/kernels/q6k.h src/kernels/q41.h src/kernels/q4x4.h src/kernels/rowmm.h src/pool.h src/gguf.h src/model.h src/tokenizer.h src/unicode_tables.h
-BINS = neoncoder bench_matmul bench_q4_matmul bench_model test_matmul test_q4q8 test_gguf test_tokenizer test_server test_model gguf_inspect
+BINS = neoncoder bench_matmul bench_q4_matmul bench_model bench_spec test_matmul test_q4q8 test_gguf test_tokenizer test_server test_model gguf_inspect
 
 all: $(BINS)
 
@@ -27,6 +27,9 @@ test_gguf: $(KERNELS) $(HEADERS) tests/test_gguf.c
 
 bench_model: $(KERNELS) $(HEADERS) bench/bench_model.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) bench/bench_model.c $(LDFLAGS)
+
+bench_spec: $(KERNELS) $(HEADERS) src/chat.c src/chat.h src/json.c src/json.h src/spec.c src/spec.h bench/bench_spec.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/chat.c src/json.c src/spec.c bench/bench_spec.c $(LDFLAGS)
 
 test_tokenizer: $(KERNELS) $(HEADERS) tests/test_tokenizer.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tests/test_tokenizer.c $(LDFLAGS)

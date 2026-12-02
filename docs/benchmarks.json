@@ -550,42 +550,60 @@
     "prompts": [
      {
       "prompt": "Write a C function that reverses a string in place.",
-      "plain_tps": 13.4,
-      "draft_tps": 16.4,
+      "plain_tps": 13.1,
+      "draft_tps": 24.0,
       "accepted": 97,
       "proposed": 128,
       "identical": true,
-      "llamacpp_draft_tps": 16.5
+      "llamacpp_draft_tps": 24.0
      },
      {
       "prompt": "Explain what a mutex is in two sentences.",
-      "plain_tps": 13.2,
-      "draft_tps": 9.2,
+      "plain_tps": 13.0,
+      "draft_tps": 16.2,
       "accepted": 26,
       "proposed": 64,
       "identical": true,
-      "llamacpp_draft_tps": 9.8
+      "llamacpp_draft_tps": 14.6
      },
      {
       "prompt": "Write a Python function to check if a number is prime.",
-      "plain_tps": 13.3,
-      "draft_tps": 17.2,
+      "plain_tps": 12.9,
+      "draft_tps": 22.7,
       "accepted": 102,
       "proposed": 116,
       "identical": true,
-      "llamacpp_draft_tps": 19.1
+      "llamacpp_draft_tps": 23.8
      },
      {
       "prompt": "Write a bash one-liner that counts lines in all .py files.",
-      "plain_tps": 13.3,
-      "draft_tps": 18.1,
+      "plain_tps": 12.9,
+      "draft_tps": 22.5,
       "accepted": 99,
       "proposed": 124,
       "identical": true,
-      "llamacpp_draft_tps": 17.4
+      "llamacpp_draft_tps": 20.8
      }
     ],
-    "method": "Both engines: 7B target, 0.5B draft, k=4, greedy, 4 threads, 128 tokens, identical ChatML prompt bytes (llama.cpp b12845 llama-speculative-simple --spec-type draft-simple --spec-draft-n-max 4 --spec-draft-n-min 0); runs alternated between engines, best of 3 each; plain_tps is neoncoder without a draft. Both engines produced the same text."
+    "method": "Both engines: 7B target, 0.5B draft, at most 4 proposals per step (neoncoder stops proposing when the draft's top-token probability is below 0.7, --draft-p default), greedy, 4 threads, 128 tokens, identical ChatML prompt bytes (llama.cpp b12845 llama-speculative-simple --spec-type draft-simple --spec-draft-n-max 4 --spec-draft-n-min 0); separate processes, alternating engines, best of 3 each. plain_tps: neoncoder without a draft, in-process (bench_spec). Both engines produced the same text as plain greedy decoding.",
+    "draft_p": 0.7,
+    "bench_spec": {
+     "note": "bench/bench_spec.c, models loaded once, best of 3, tok/s over the 4 prompts",
+     "plain": 13.0,
+     "k4_p0": 19.8,
+     "k4_p0.3": 19.3,
+     "k4_p0.5": 19.4,
+     "k4_p0.7": 20.0,
+     "k6_p0.5": 18.0,
+     "k6_p0.7": 19.8,
+     "k8_p0.7": 19.6,
+     "k8_p0.8": 19.7,
+     "mutex_prompt": {
+      "plain": 13.0,
+      "k4_p0": 13.2,
+      "k4_p0.7": 14.9
+     }
+    }
    }
   },
   {

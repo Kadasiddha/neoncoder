@@ -24,8 +24,12 @@ typedef struct {
 /* Called for each generated token; return nonzero to stop. */
 typedef int (*nc_spec_emit_fn)(void *user, int32_t id);
 
-/* Generates up to max_tokens (stopping on any id in stop); returns the count, or -1 on an eval error. */
-int nc_spec_generate(nc_ctx_t *target, nc_ctx_t *draft, int k, int max_tokens, const int32_t *stop,
+/*
+ * k: most tokens proposed per round. p_min: the draft stops proposing once its
+ * most likely token has probability below this (0 = always propose k). It only
+ * affects speed; the output is plain greedy decoding of the target either way.
+ * Generates up to max_tokens (stopping on any id in stop); returns the count, or -1 on an eval error. */
+int nc_spec_generate(nc_ctx_t *target, nc_ctx_t *draft, int k, float p_min, int max_tokens, const int32_t *stop,
                      int n_stop, nc_spec_emit_fn emit, void *user, nc_spec_stats_t *stats);
 
 #endif
