@@ -261,7 +261,8 @@ struct nc_ctx {
 
 typedef struct {
     const nc_weight_t *w;
-    atomic_int next, failed;
+    void **tmp; /* one group-sized buffer per pool thread, allocated before anything is rewritten */
+    atomic_int next;
 } repack_job_t;
 
 /*
@@ -271,17 +272,12 @@ typedef struct {
  * become private copies of the file mapping, so memory holds one copy.
  */
 static void repack_worker(void *arg, int ith, int nth) {
-    (void)ith;
     (void)nth;
     repack_job_t *j = arg;
     const nc_weight_t *w = j->w;
     int nb = w->cols / 32, q4 = w->type == GGUF_TYPE_Q4_0;
     size_t group = (q4 ? sizeof(q4_block_t) : sizeof(q8_0_block_t)) * 4 * (size_t)nb;
-    void *tmp = malloc(group);
-    if (!tmp) {
-        atomic_store(&j->failed, 1);
-        return;
-    }
+    void *tmp = j->tmp[ith];
     const int chunk = 16;
     for (;;) {
         int g0 = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
@@ -294,7 +290,6 @@ static void repack_worker(void *arg, int ith, int nth) {
             else q8x4_repack(tmp, 4, w->cols, (q8x4_block_t *)p, 0, 4);
         }
     }
-    free(tmp);
 }
 
 /* Repacks a Q4_0 / Q8_0 matrix (rows a multiple of 4) for the int8 kernels. Returns 0 on failure. */
@@ -305,14 +300,21 @@ static int pack_weight(nc_weight_t *w, q4_pool_t *pool) {
     long page = sysconf(_SC_PAGESIZE);
     uintptr_t a = (uintptr_t)w->data & ~((uintptr_t)page - 1);
     uintptr_t e = ((uintptr_t)w->data + bytes + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+    int nth = q4_pool_size(pool);
+    size_t group = block * 4 * (size_t)(w->cols / 32);
+    void *tmp[256] = {0};
+    int ok = 1;
+    for (int i = 0; i < nth && ok; i++) ok = (tmp[i] = malloc(group)) != NULL;
     /* The mapping is private, so writes never reach the file. */
-    if (mprotect((void *)a, e - a, PROT_READ | PROT_WRITE)) return 0;
-    w->packed = (void *)w->data;
-    repack_job_t job = {w, 0, 0};
-    atomic_init(&job.next, 0);
-    atomic_init(&job.failed, 0);
-    q4_pool_run(pool, repack_worker, &job);
-    return !atomic_load(&job.failed);
+    if (ok && mprotect((void *)a, e - a, PROT_READ | PROT_WRITE)) ok = 0;
+    if (ok) {
+        w->packed = (void *)w->data;
+        repack_job_t job = {w, tmp, 0};
+        atomic_init(&job.next, 0);
+        q4_pool_run(pool, repack_worker, &job);
+    }
+    for (int i = 0; i < nth; i++) free(tmp[i]);
+    return ok;
 }
 
 nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int precise, char *err,

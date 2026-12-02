@@ -7,54 +7,42 @@
    "file_gb": 0.42873024,
    "threads": 4,
    "neoncoder": {
-    "pp": 499.13,
-    "tg": 132.16,
-    "load_s": 0.03,
-    "peak_rss_gb": 0.37584896,
+    "pp": 900.22,
+    "tg": 146.71,
     "pp_rounds": [
-     499.13,
-     472.49,
-     462.61,
-     414.81,
-     433.64,
-     444.42
+     875.62,
+     857.85,
+     900.22
     ],
     "tg_rounds": [
-     132.16,
-     131.81,
-     129.71,
-     124.48,
-     126.48,
-     128.91
-    ]
+     141.76,
+     142.92,
+     146.71
+    ],
+    "load_s": 0.09,
+    "peak_rss_gb": 0.375226368
    },
    "llamacpp": {
-    "pp": 953.31769,
-    "tg": 151.790056,
-    "load_s": 0.293,
-    "peak_rss_gb": 0.82919424,
+    "pp": 1090.129432,
+    "tg": 152.16759,
     "pp_rounds": [
-     953.31769,
-     933.955319,
-     913.498689,
-     867.557264,
-     882.706968,
-     888.676613
+     1090.004387,
+     1083.020789,
+     1090.129432
     ],
     "tg_rounds": [
-     151.790056,
-     147.98887,
-     151.118939,
-     149.511666,
-     149.940885,
-     150.228097
-    ]
+     148.05706,
+     152.16759,
+     149.554988
+    ],
+    "load_s": 0.285,
+    "peak_rss_gb": 0.829177856
    },
    "accuracy": {
     "neoncoder_int8": {
-     "rel_rms": 0.01949054151615389,
-     "kl_mean": 0.0014560910675673934,
-     "kl_max": 0.01121347075085979,
+     "rel_rms": 0.017520852273242828,
+     "kl_mean": 0.0015749155515393236,
+     "kl_max": 0.012921337764839023,
      "top1_vs_exact": 1.0
     },
     "neoncoder_precise": {
@@ -122,387 +110,48 @@
    ]
   },
   {
-   "name": "Qwen2.5-Coder-1.5B",
-   "params_b": 1.54,
-   "file": "model.gguf",
-   "file_gb": 1.066227264,
-   "threads": 4,
-   "neoncoder": {
-    "pp": 164.17,
-    "tg": 51.04,
-    "load_s": 0.03,
-    "peak_rss_gb": 0.959987712,
-    "pp_rounds": [
-     164.17,
-     136.54,
-     129.42
-    ],
-    "tg_rounds": [
-     51.04,
-     48.08,
-     47.1
-    ]
-   },
-   "llamacpp": {
-    "pp": 295.33965,
-    "tg": 58.765651,
-    "load_s": 0.458,
-    "peak_rss_gb": 2.049343488,
-    "pp_rounds": [
-     295.33965,
-     271.531816,
-     264.648327
-    ],
-    "tg_rounds": [
-     58.765651,
-     57.635562,
-     57.979707
-    ]
-   },
-   "accuracy": {
-    "neoncoder_int8": {
-     "rel_rms": 0.013359209048090813,
-     "kl_mean": 0.0011711738261525474,
-     "kl_max": 0.03471026594489115,
-     "top1_vs_exact": 1.0
-    },
-    "neoncoder_precise": {
-     "rel_rms": 7.245977539940153e-07,
-     "kl_mean": 5.022262049175971e-12,
-     "kl_max": 1.4367116480722918e-10,
-     "top1_vs_exact": 1.0
-    },
-    "llamacpp_default": {
-     "rel_rms": 0.01556956709046002,
-     "kl_mean": 0.000682119776236006,
-     "kl_max": 0.016187023975938526,
-     "top1_vs_exact": 1.0
-    },
-    "llamacpp_exact": {
-     "rel_rms": 0.016349919814245484,
-     "kl_mean": 0.0010749302842595581,
-     "kl_max": 0.02418612179448079,
-     "top1_vs_exact": 1.0
-    },
-    "top1_neoncoder_vs_llamacpp": 1.0,
-    "positions": 34
-   },
-   "greedy": [
-    {
-     "prompt": "completion: def fibonacci(n):",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 68,
-     "neoncoder_tokens": 68,
-     "identical_prefix": 68,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a C function that reverses a string in place.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Explain what a mutex is in two sentences.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 42,
-     "neoncoder_tokens": 42,
-     "identical_prefix": 42,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a Python function to check if a number is prime.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 27,
-     "identical": false
-    }
-   ]
-  },
-  {
-   "name": "Qwen2.5-Coder-3B",
-   "params_b": 3.09,
-   "file": "model.gguf",
-   "file_gb": 1.997879744,
-   "threads": 4,
-   "neoncoder": {
-    "pp": 74.03,
-    "tg": 26.64,
-    "load_s": 0.05,
-    "peak_rss_gb": 1.84950784,
-    "pp_rounds": [
-     74.03,
-     57.9,
-     68.5
-    ],
-    "tg_rounds": [
-     26.64,
-     18.89,
-     26.18
-    ]
-   },
-   "llamacpp": {
-    "pp": 145.23676,
-    "tg": 30.296893,
-    "load_s": 0.867,
-    "peak_rss_gb": 3.868606464,
-    "pp_rounds": [
-     123.908769,
-     145.23676,
-     130.369973
-    ],
-    "tg_rounds": [
-     23.997738,
-     20.387661,
-     30.296893
-    ]
-   },
-   "accuracy": {
-    "neoncoder_int8": {
-     "rel_rms": 0.033056825718471586,
-     "kl_mean": 0.0020806173712779657,
-     "kl_max": 0.016922747917840205,
-     "top1_vs_exact": 1.0
-    },
-    "neoncoder_precise": {
-     "rel_rms": 9.97801002082256e-07,
-     "kl_mean": 3.038854107911332e-12,
-     "kl_max": 2.4127270562235114e-11,
-     "top1_vs_exact": 1.0
-    },
-    "llamacpp_default": {
-     "rel_rms": 0.03328257904008641,
-     "kl_mean": 0.0016519230831392414,
-     "kl_max": 0.011420505974255056,
-     "top1_vs_exact": 0.9705882352941176
-    },
-    "llamacpp_exact": {
-     "rel_rms": 0.03291738496835052,
-     "kl_mean": 0.0019359107306795807,
-     "kl_max": 0.015551322998158989,
-     "top1_vs_exact": 0.9705882352941176
-    },
-    "top1_neoncoder_vs_llamacpp": 0.9705882352941176,
-    "positions": 34
-   },
-   "greedy": [
-    {
-     "prompt": "completion: def fibonacci(n):",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 68,
-     "neoncoder_tokens": 68,
-     "identical_prefix": 68,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a C function that reverses a string in place.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Explain what a mutex is in two sentences.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 43,
-     "neoncoder_tokens": 39,
-     "identical_prefix": 17,
-     "identical": false
-    },
-    {
-     "prompt": "chat: Write a Python function to check if a number is prime.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 78,
-     "identical": false
-    }
-   ]
-  },
-  {
-   "name": "Qwen2.5-Coder-7B",
-   "params_b": 7.62,
-   "file": "model.gguf",
-   "file_gb": 4.43139072,
-   "threads": 4,
-   "neoncoder": {
-    "pp": 27.71,
-    "tg": 12.88,
-    "load_s": 0.05,
-    "peak_rss_gb": 4.153344,
-    "pp_rounds": [
-     22.95,
-     18.01,
-     23.3,
-     27.71,
-     23.63,
-     23.17
-    ],
-    "tg_rounds": [
-     11.41,
-     8.46,
-     11.51,
-     12.88,
-     12.11,
-     12.08
-    ]
-   },
-   "llamacpp": {
-    "pp": 66.310736,
-    "tg": 13.750421,
-    "load_s": 3.157,
-    "peak_rss_gb": 8.255504384,
-    "pp_rounds": [
-     51.093625,
-     66.310736,
-     51.816097,
-     56.75814,
-     57.749592,
-     52.596251
-    ],
-    "tg_rounds": [
-     13.424663,
-     13.625712,
-     13.396237,
-     13.750421,
-     13.454423,
-     13.446181
-    ]
-   },
-   "accuracy": {
-    "neoncoder_int8": {
-     "rel_rms": 0.010529384083280545,
-     "kl_mean": 8.707759977647452e-05,
-     "kl_max": 0.0008273758105314974,
-     "top1_vs_exact": 1.0
-    },
-    "neoncoder_precise": {
-     "rel_rms": 5.746917981286266e-07,
-     "kl_mean": 8.612226277666122e-13,
-     "kl_max": 7.4254440742688e-12,
-     "top1_vs_exact": 1.0
-    },
-    "llamacpp_default": {
-     "rel_rms": 0.016123532543702458,
-     "kl_mean": 0.00021827215111100133,
-     "kl_max": 0.0022627705480457137,
-     "top1_vs_exact": 1.0
-    },
-    "llamacpp_exact": {
-     "rel_rms": 0.016361465798671898,
-     "kl_mean": 0.00017812303658017577,
-     "kl_max": 0.0025674148959253696,
-     "top1_vs_exact": 1.0
-    },
-    "top1_neoncoder_vs_llamacpp": 1.0,
-    "positions": 34
-   },
-   "greedy": [
-    {
-     "prompt": "completion: def fibonacci(n):",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 70,
-     "neoncoder_tokens": 70,
-     "identical_prefix": 70,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a C function that reverses a string in place.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 22,
-     "identical": false
-    },
-    {
-     "prompt": "chat: Explain what a mutex is in two sentences.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 50,
-     "neoncoder_tokens": 53,
-     "identical_prefix": 13,
-     "identical": false
-    },
-    {
-     "prompt": "chat: Write a Python function to check if a number is prime.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    },
-    {
-     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
-     "same_prompt_tokens": true,
-     "llamacpp_tokens": 128,
-     "neoncoder_tokens": 128,
-     "identical_prefix": 128,
-     "identical": true
-    }
-   ]
-  },
-  {
    "name": "DeepSeek-Coder-1.3B (Q8_0)",
    "params_b": 1.35,
    "file": "model.gguf",
    "file_gb": 1.432092192,
    "threads": 4,
    "neoncoder": {
-    "pp": 182.01,
+    "pp": 281.79,
+    "tg": 42.47,
     "pp_rounds": [
-     120.54,
-     182.01,
-     172.89
+     281.79,
+     256.93,
+     246.16
     ],
-    "tg": 38.68,
     "tg_rounds": [
-     26.83,
-     38.68,
-     31.35
+     42.47,
+     42.44,
+     42.32
     ],
-    "load_s": 0.01,
-    "peak_rss_gb": 1.38010624
+    "load_s": 0.25,
+    "peak_rss_gb": 1.380302848
    },
    "llamacpp": {
-    "pp": 309.073521,
+    "pp": 248.547313,
+    "tg": 41.478027,
     "pp_rounds": [
-     309.073521,
-     287.354631,
-     303.754569
+     248.547313,
+     245.186324,
+     245.870113
     ],
-    "tg": 38.531644,
     "tg_rounds": [
-     30.771651,
-     32.797884,
-     38.531644
+     41.478027,
+     41.453195,
+     41.351809
     ],
-    "load_s": 1.503,
-    "peak_rss_gb": 3.144040448
+    "load_s": 1.569,
+    "peak_rss_gb": 3.144024064
    },
    "accuracy": {
     "neoncoder_int8": {
-     "rel_rms": 0.01734705380117494,
-     "kl_mean": 8.536463893192587e-05,
-     "kl_max": 0.004361649373644468,
+     "rel_rms": 0.03302785421181377,
+     "kl_mean": 9.675725469501888e-05,
+     "kl_max": 0.004832036473586744,
      "top1_vs_exact": 1.0
     },
     "neoncoder_precise": {
@@ -570,44 +219,418 @@
    ]
   },
   {
+   "name": "Qwen2.5-Coder-1.5B",
+   "params_b": 1.54,
+   "file": "model.gguf",
+   "file_gb": 1.066227264,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 262.04,
+    "tg": 53.8,
+    "pp_rounds": [
+     262.04,
+     243.77,
+     229.39
+    ],
+    "tg_rounds": [
+     53.8,
+     53.72,
+     53.15
+    ],
+    "load_s": 0.16,
+    "peak_rss_gb": 0.960135168
+   },
+   "llamacpp": {
+    "pp": 273.681584,
+    "tg": 58.228802,
+    "pp_rounds": [
+     269.694117,
+     264.179363,
+     273.681584
+    ],
+    "tg_rounds": [
+     57.950223,
+     55.225865,
+     58.228802
+    ],
+    "load_s": 0.445,
+    "peak_rss_gb": 2.049261568
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.01355867856874265,
+     "kl_mean": 0.0011937573626878233,
+     "kl_max": 0.03427202429508822,
+     "top1_vs_exact": 1.0
+    },
+    "neoncoder_precise": {
+     "rel_rms": 7.245977539940153e-07,
+     "kl_mean": 5.022262049175971e-12,
+     "kl_max": 1.4367116480722918e-10,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.01556956709046002,
+     "kl_mean": 0.000682119776236006,
+     "kl_max": 0.016187023975938526,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.016349919814245484,
+     "kl_mean": 0.0010749302842595581,
+     "kl_max": 0.02418612179448079,
+     "top1_vs_exact": 1.0
+    },
+    "top1_neoncoder_vs_llamacpp": 1.0,
+    "positions": 34
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 68,
+     "neoncoder_tokens": 68,
+     "identical_prefix": 68,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 42,
+     "neoncoder_tokens": 42,
+     "identical_prefix": 42,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 4,
+     "identical": false
+    }
+   ]
+  },
+  {
+   "name": "Qwen2.5-Coder-3B",
+   "params_b": 3.09,
+   "file": "model.gguf",
+   "file_gb": 1.997879744,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 117.22,
+    "tg": 29.72,
+    "pp_rounds": [
+     117.22,
+     109.06,
+     106.57
+    ],
+    "tg_rounds": [
+     29.72,
+     29.23,
+     29.02
+    ],
+    "load_s": 0.31,
+    "peak_rss_gb": 1.849737216
+   },
+   "llamacpp": {
+    "pp": 130.334279,
+    "tg": 30.732548,
+    "pp_rounds": [
+     130.334279,
+     128.998805,
+     128.961726
+    ],
+    "tg_rounds": [
+     30.713088,
+     30.732548,
+     30.729121
+    ],
+    "load_s": 0.837,
+    "peak_rss_gb": 3.868442624
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.03144356722038338,
+     "kl_mean": 0.002080453903166442,
+     "kl_max": 0.01897604214143097,
+     "top1_vs_exact": 0.9705882352941176
+    },
+    "neoncoder_precise": {
+     "rel_rms": 9.97801002082256e-07,
+     "kl_mean": 3.038854107911332e-12,
+     "kl_max": 2.4127270562235114e-11,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.03328257904008641,
+     "kl_mean": 0.0016519230831392414,
+     "kl_max": 0.011420505974255056,
+     "top1_vs_exact": 0.9705882352941176
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.03291738496835052,
+     "kl_mean": 0.0019359107306795807,
+     "kl_max": 0.015551322998158989,
+     "top1_vs_exact": 0.9705882352941176
+    },
+    "top1_neoncoder_vs_llamacpp": 0.9411764705882353,
+    "positions": 34
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 68,
+     "neoncoder_tokens": 68,
+     "identical_prefix": 68,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 43,
+     "neoncoder_tokens": 43,
+     "identical_prefix": 43,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 78,
+     "identical": false
+    }
+   ]
+  },
+  {
+   "name": "Qwen2.5-Coder-7B",
+   "params_b": 7.62,
+   "file": "model.gguf",
+   "file_gb": 4.43139072,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 44.84,
+    "tg": 13.34,
+    "pp_rounds": [
+     44.84,
+     44.38,
+     44.03
+    ],
+    "tg_rounds": [
+     13.28,
+     13.34,
+     13.31
+    ],
+    "load_s": 0.69,
+    "peak_rss_gb": 4.153638912
+   },
+   "llamacpp": {
+    "pp": 55.172026,
+    "tg": 13.859581,
+    "pp_rounds": [
+     54.898267,
+     55.172026,
+     54.889995
+    ],
+    "tg_rounds": [
+     13.819925,
+     13.746899,
+     13.859581
+    ],
+    "load_s": 1.644,
+    "peak_rss_gb": 8.721989632
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.011051523145150389,
+     "kl_mean": 7.35140041351304e-05,
+     "kl_max": 0.00043995725538303204,
+     "top1_vs_exact": 1.0
+    },
+    "neoncoder_precise": {
+     "rel_rms": 5.746917981286266e-07,
+     "kl_mean": 8.612226277666122e-13,
+     "kl_max": 7.4254440742688e-12,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.016123532543702458,
+     "kl_mean": 0.00021827215111100133,
+     "kl_max": 0.0022627705480457137,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.016361465798671898,
+     "kl_mean": 0.00017812303658017577,
+     "kl_max": 0.0025674148959253696,
+     "top1_vs_exact": 1.0
+    },
+    "top1_neoncoder_vs_llamacpp": 1.0,
+    "positions": 34
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 70,
+     "neoncoder_tokens": 70,
+     "identical_prefix": 70,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 22,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 50,
+     "neoncoder_tokens": 42,
+     "identical_prefix": 13,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    }
+   ],
+   "speculative": {
+    "draft": "qwen2.5-coder-0.5b-q4_0",
+    "k": 4,
+    "prompts": [
+     {
+      "prompt": "Write a C function that reverses a string in place.",
+      "plain_tps": 13.4,
+      "draft_tps": 16.4,
+      "accepted": 97,
+      "proposed": 128,
+      "identical": true,
+      "llamacpp_draft_tps": 16.5
+     },
+     {
+      "prompt": "Explain what a mutex is in two sentences.",
+      "plain_tps": 13.2,
+      "draft_tps": 9.2,
+      "accepted": 26,
+      "proposed": 64,
+      "identical": true,
+      "llamacpp_draft_tps": 9.8
+     },
+     {
+      "prompt": "Write a Python function to check if a number is prime.",
+      "plain_tps": 13.3,
+      "draft_tps": 17.2,
+      "accepted": 102,
+      "proposed": 116,
+      "identical": true,
+      "llamacpp_draft_tps": 19.1
+     },
+     {
+      "prompt": "Write a bash one-liner that counts lines in all .py files.",
+      "plain_tps": 13.3,
+      "draft_tps": 18.1,
+      "accepted": 99,
+      "proposed": 124,
+      "identical": true,
+      "llamacpp_draft_tps": 17.4
+     }
+    ],
+    "method": "Both engines: 7B target, 0.5B draft, k=4, greedy, 4 threads, 128 tokens, identical ChatML prompt bytes (llama.cpp b12845 llama-speculative-simple --spec-type draft-simple --spec-draft-n-max 4 --spec-draft-n-min 0); runs alternated between engines, best of 3 each; plain_tps is neoncoder without a draft. Both engines produced the same text."
+   }
+  },
+  {
    "name": "GLM-4-9B-0414",
    "params_b": 9.4,
    "file": "model.gguf",
    "file_gb": 5.477463424,
    "threads": 4,
    "neoncoder": {
-    "pp": 20.75,
+    "pp": 30.12,
+    "tg": 10.29,
     "pp_rounds": [
-     20.75,
-     18.87
+     30.12,
+     29.41,
+     29.15
     ],
-    "tg": 9.5,
     "tg_rounds": [
-     9.5,
-     9.22
+     10.29,
+     10.23,
+     10.2
     ],
-    "load_s": 0.06,
-    "peak_rss_gb": 5.167038464
+    "load_s": 2.04,
+    "peak_rss_gb": 5.136826368
    },
    "llamacpp": {
-    "pp": 40.17,
+    "pp": 37.590656,
+    "tg": 10.909491,
     "pp_rounds": [
-     40.17,
-     37.39
+     37.590656,
+     36.705732,
+     36.35578
     ],
-    "tg": 10.84,
     "tg_rounds": [
-     10.84,
-     10.79
+     10.909491,
+     10.899817,
+     10.905809
     ],
-    "load_s": 4.41,
-    "peak_rss_gb": 9.432072192
+    "load_s": 4.233,
+    "peak_rss_gb": 8.957853696
    },
    "accuracy": {
     "neoncoder_int8": {
-     "rel_rms": 0.020689927991464133,
-     "kl_mean": 8.472271856319913e-05,
-     "kl_max": 0.0032408407083111654,
+     "rel_rms": 0.019995531861209948,
+     "kl_mean": 8.985827386859892e-05,
+     "kl_max": 0.003322868939911458,
      "top1_vs_exact": 1.0
     },
     "neoncoder_precise": {
@@ -672,8 +695,7 @@
      "identical_prefix": 110,
      "identical": true
     }
-   ],
-   "speed_note": "measured back to back after a warm-up (all neoncoder rounds, then all llama.cpp rounds) because alternating the engines evicted this 5.5 GB model from memory on the 16 GB machine"
+   ]
   }
  ],
  "machine": "MacBook Air (M1, 2020), 16 GB, 512 GB SSD, macOS 27.2.1 - 4 threads - best of 3-6 alternating runs",

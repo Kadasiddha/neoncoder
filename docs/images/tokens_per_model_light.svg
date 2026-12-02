@@ -6,42 +6,42 @@
 <line x1="70" x2="440" y1="330.0" y2="330.0" stroke="#e6e6e6" stroke-width="1"/>
 <text x="62.0" y="334.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">0</text>
 <line x1="70" x2="440" y1="272.5" y2="272.5" stroke="#e6e6e6" stroke-width="1"/>
-<text x="62.0" y="276.5" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">300</text>
+<text x="62.0" y="276.5" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">375</text>
 <line x1="70" x2="440" y1="215.0" y2="215.0" stroke="#e6e6e6" stroke-width="1"/>
-<text x="62.0" y="219.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">600</text>
+<text x="62.0" y="219.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">750</text>
 <line x1="70" x2="440" y1="157.5" y2="157.5" stroke="#e6e6e6" stroke-width="1"/>
-<text x="62.0" y="161.5" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">900</text>
+<text x="62.0" y="161.5" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1,125</text>
 <line x1="70" x2="440" y1="100.0" y2="100.0" stroke="#e6e6e6" stroke-width="1"/>
-<text x="62.0" y="104.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1,200</text>
-<path d="M81.0,330.0 V238.3 Q81.0,234.3 85.0,234.3 H95.8 Q99.8,234.3 99.8,238.3 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-0.5B neoncoder: 499 tok/s</title></path>
-<text x="90.4" y="229.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">499</text>
-<path d="M101.8,330.0 V151.3 Q101.8,147.3 105.8,147.3 H116.7 Q120.7,147.3 120.7,151.3 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-0.5B llama.cpp: 953 tok/s</title></path>
-<text x="111.2" y="142.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">953</text>
+<text x="62.0" y="104.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1,500</text>
+<path d="M81.0,330.0 V196.0 Q81.0,192.0 85.0,192.0 H95.8 Q99.8,192.0 99.8,196.0 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-0.5B neoncoder: 900 tok/s</title></path>
+<text x="90.4" y="187.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">900</text>
+<path d="M101.8,330.0 V166.8 Q101.8,162.8 105.8,162.8 H116.7 Q120.7,162.8 120.7,166.8 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-0.5B llama.cpp: 1,090 tok/s</title></path>
+<text x="111.2" y="157.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1,090</text>
 <text x="100.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">0.5B</text>
-<path d="M142.7,330.0 V302.5 Q142.7,298.5 146.7,298.5 H157.5 Q161.5,298.5 161.5,302.5 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-1.5B neoncoder: 164 tok/s</title></path>
-<text x="152.1" y="293.5" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">164</text>
-<path d="M163.5,330.0 V277.4 Q163.5,273.4 167.5,273.4 H178.3 Q182.3,273.4 182.3,277.4 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-1.5B llama.cpp: 295 tok/s</title></path>
-<text x="172.9" y="268.4" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">295</text>
-<text x="162.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1.5B</text>
-<path d="M204.3,330.0 V319.8 Q204.3,315.8 208.3,315.8 H219.2 Q223.2,315.8 223.2,319.8 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-3B neoncoder: 74.0 tok/s</title></path>
-<text x="213.7" y="310.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">74.0</text>
-<path d="M225.2,330.0 V306.2 Q225.2,302.2 229.2,302.2 H240.0 Q244.0,302.2 244.0,306.2 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-3B llama.cpp: 145 tok/s</title></path>
-<text x="234.6" y="297.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">145</text>
-<text x="224.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">3B</text>
-<path d="M266.0,330.0 V328.7 Q266.0,324.7 270.0,324.7 H280.8 Q284.8,324.7 284.8,328.7 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-7B neoncoder: 27.7 tok/s</title></path>
-<text x="275.4" y="319.7" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">27.7</text>
-<path d="M286.8,330.0 V321.3 Q286.8,317.3 290.8,317.3 H301.7 Q305.7,317.3 305.7,321.3 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-7B llama.cpp: 66.3 tok/s</title></path>
-<text x="296.2" y="312.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">66.3</text>
-<text x="285.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">7B</text>
-<path d="M327.7,330.0 V299.1 Q327.7,295.1 331.7,295.1 H342.5 Q346.5,295.1 346.5,299.1 V330.0 Z" fill="#257de0"><title>DeepSeek-Coder-1.3B (Q8_0) neoncoder: 182 tok/s</title></path>
-<text x="337.1" y="290.1" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">182</text>
-<path d="M348.5,330.0 V274.8 Q348.5,270.8 352.5,270.8 H363.3 Q367.3,270.8 367.3,274.8 V330.0 Z" fill="#f47230"><title>DeepSeek-Coder-1.3B (Q8_0) llama.cpp: 309 tok/s</title></path>
-<text x="357.9" y="265.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">309</text>
-<text x="347.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">DS 1.3B</text>
-<path d="M389.3,330.0 V330.0 Q389.3,326.0 393.3,326.0 H404.2 Q408.2,326.0 408.2,330.0 V330.0 Z" fill="#257de0"><title>GLM-4-9B-0414 neoncoder: 20.8 tok/s</title></path>
-<text x="398.8" y="321.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">20.8</text>
-<path d="M410.2,330.0 V326.3 Q410.2,322.3 414.2,322.3 H425.0 Q429.0,322.3 429.0,326.3 V330.0 Z" fill="#f47230"><title>GLM-4-9B-0414 llama.cpp: 40.2 tok/s</title></path>
-<text x="419.6" y="317.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">40.2</text>
+<path d="M142.7,330.0 V290.8 Q142.7,286.8 146.7,286.8 H157.5 Q161.5,286.8 161.5,290.8 V330.0 Z" fill="#257de0"><title>DeepSeek-Coder-1.3B (Q8_0) neoncoder: 282 tok/s</title></path>
+<text x="152.1" y="281.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">282</text>
+<path d="M163.5,330.0 V295.9 Q163.5,291.9 167.5,291.9 H178.3 Q182.3,291.9 182.3,295.9 V330.0 Z" fill="#f47230"><title>DeepSeek-Coder-1.3B (Q8_0) llama.cpp: 249 tok/s</title></path>
+<text x="172.9" y="286.9" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">249</text>
+<text x="162.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">DS 1.3B</text>
+<path d="M204.3,330.0 V293.8 Q204.3,289.8 208.3,289.8 H219.2 Q223.2,289.8 223.2,293.8 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-1.5B neoncoder: 262 tok/s</title></path>
+<text x="213.7" y="284.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">262</text>
+<path d="M225.2,330.0 V292.0 Q225.2,288.0 229.2,288.0 H240.0 Q244.0,288.0 244.0,292.0 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-1.5B llama.cpp: 274 tok/s</title></path>
+<text x="234.6" y="283.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">274</text>
+<text x="224.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1.5B</text>
+<path d="M266.0,330.0 V316.0 Q266.0,312.0 270.0,312.0 H280.8 Q284.8,312.0 284.8,316.0 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-3B neoncoder: 117 tok/s</title></path>
+<text x="275.4" y="307.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">117</text>
+<path d="M286.8,330.0 V314.0 Q286.8,310.0 290.8,310.0 H301.7 Q305.7,310.0 305.7,314.0 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-3B llama.cpp: 130 tok/s</title></path>
+<text x="296.2" y="305.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">130</text>
+<text x="285.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">3B</text>
+<path d="M327.7,330.0 V327.1 Q327.7,323.1 331.7,323.1 H342.5 Q346.5,323.1 346.5,327.1 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-7B neoncoder: 44.8 tok/s</title></path>
+<text x="337.1" y="318.1" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">44.8</text>
+<path d="M348.5,330.0 V325.5 Q348.5,321.5 352.5,321.5 H363.3 Q367.3,321.5 367.3,325.5 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-7B llama.cpp: 55.2 tok/s</title></path>
+<text x="357.9" y="316.5" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">55.2</text>
+<text x="347.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">7B</text>
+<path d="M389.3,330.0 V329.4 Q389.3,325.4 393.3,325.4 H404.2 Q408.2,325.4 408.2,329.4 V330.0 Z" fill="#257de0"><title>GLM-4-9B-0414 neoncoder: 30.1 tok/s</title></path>
+<text x="398.8" y="320.4" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">30.1</text>
+<path d="M410.2,330.0 V328.2 Q410.2,324.2 414.2,324.2 H425.0 Q429.0,324.2 429.0,328.2 V330.0 Z" fill="#f47230"><title>GLM-4-9B-0414 llama.cpp: 37.6 tok/s</title></path>
+<text x="419.6" y="319.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">37.6</text>
 <text x="409.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">GLM-4-9B-0414</text>
 <line x1="70" x2="440" y1="330" y2="330" stroke="#666666" stroke-width="1"/>
 <text x="480.0" y="86.0" fill="#191919" font-size="13" font-weight="600" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">Generation (tg128)</text>
@@ -55,35 +55,35 @@
 <text x="522.0" y="161.5" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">150</text>
 <line x1="530" x2="900" y1="100.0" y2="100.0" stroke="#e6e6e6" stroke-width="1"/>
 <text x="522.0" y="104.0" fill="#666666" font-size="11" font-weight="400" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">200</text>
-<path d="M541.0,330.0 V182.0 Q541.0,178.0 545.0,178.0 H555.8 Q559.8,178.0 559.8,182.0 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-0.5B neoncoder: 132 tok/s</title></path>
-<text x="550.4" y="173.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">132</text>
-<path d="M561.8,330.0 V159.4 Q561.8,155.4 565.8,155.4 H576.7 Q580.7,155.4 580.7,159.4 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-0.5B llama.cpp: 152 tok/s</title></path>
-<text x="571.2" y="150.4" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">152</text>
+<path d="M541.0,330.0 V165.3 Q541.0,161.3 545.0,161.3 H555.8 Q559.8,161.3 559.8,165.3 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-0.5B neoncoder: 147 tok/s</title></path>
+<text x="550.4" y="156.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">147</text>
+<path d="M561.8,330.0 V159.0 Q561.8,155.0 565.8,155.0 H576.7 Q580.7,155.0 580.7,159.0 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-0.5B llama.cpp: 152 tok/s</title></path>
+<text x="571.2" y="150.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">152</text>
 <text x="560.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">0.5B</text>
-<path d="M602.7,330.0 V275.3 Q602.7,271.3 606.7,271.3 H617.5 Q621.5,271.3 621.5,275.3 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-1.5B neoncoder: 51.0 tok/s</title></path>
-<text x="612.1" y="266.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">51.0</text>
-<path d="M623.5,330.0 V266.4 Q623.5,262.4 627.5,262.4 H638.3 Q642.3,262.4 642.3,266.4 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-1.5B llama.cpp: 58.8 tok/s</title></path>
-<text x="632.9" y="257.4" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">58.8</text>
-<text x="622.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1.5B</text>
-<path d="M664.3,330.0 V303.4 Q664.3,299.4 668.3,299.4 H679.2 Q683.2,299.4 683.2,303.4 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-3B neoncoder: 26.6 tok/s</title></path>
-<text x="673.7" y="294.4" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">26.6</text>
-<path d="M685.2,330.0 V299.2 Q685.2,295.2 689.2,295.2 H700.0 Q704.0,295.2 704.0,299.2 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-3B llama.cpp: 30.3 tok/s</title></path>
-<text x="694.6" y="290.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">30.3</text>
-<text x="684.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">3B</text>
-<path d="M726.0,330.0 V319.2 Q726.0,315.2 730.0,315.2 H740.8 Q744.8,315.2 744.8,319.2 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-7B neoncoder: 12.9 tok/s</title></path>
-<text x="735.4" y="310.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">12.9</text>
-<path d="M746.8,330.0 V318.2 Q746.8,314.2 750.8,314.2 H761.7 Q765.7,314.2 765.7,318.2 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-7B llama.cpp: 13.8 tok/s</title></path>
-<text x="756.2" y="309.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">13.8</text>
-<text x="745.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">7B</text>
-<path d="M787.7,330.0 V289.5 Q787.7,285.5 791.7,285.5 H802.5 Q806.5,285.5 806.5,289.5 V330.0 Z" fill="#257de0"><title>DeepSeek-Coder-1.3B (Q8_0) neoncoder: 38.7 tok/s</title></path>
-<text x="797.1" y="280.5" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">38.7</text>
-<path d="M808.5,330.0 V289.7 Q808.5,285.7 812.5,285.7 H823.3 Q827.3,285.7 827.3,289.7 V330.0 Z" fill="#f47230"><title>DeepSeek-Coder-1.3B (Q8_0) llama.cpp: 38.5 tok/s</title></path>
-<text x="817.9" y="280.7" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">38.5</text>
-<text x="807.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">DS 1.3B</text>
-<path d="M849.3,330.0 V323.1 Q849.3,319.1 853.3,319.1 H864.2 Q868.2,319.1 868.2,323.1 V330.0 Z" fill="#257de0"><title>GLM-4-9B-0414 neoncoder: 9.5 tok/s</title></path>
-<text x="858.7" y="314.1" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">9.5</text>
-<path d="M870.2,330.0 V321.5 Q870.2,317.5 874.2,317.5 H885.0 Q889.0,317.5 889.0,321.5 V330.0 Z" fill="#f47230"><title>GLM-4-9B-0414 llama.cpp: 10.8 tok/s</title></path>
-<text x="879.6" y="312.5" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">10.8</text>
+<path d="M602.7,330.0 V285.2 Q602.7,281.2 606.7,281.2 H617.5 Q621.5,281.2 621.5,285.2 V330.0 Z" fill="#257de0"><title>DeepSeek-Coder-1.3B (Q8_0) neoncoder: 42.5 tok/s</title></path>
+<text x="612.1" y="276.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">42.5</text>
+<path d="M623.5,330.0 V286.3 Q623.5,282.3 627.5,282.3 H638.3 Q642.3,282.3 642.3,286.3 V330.0 Z" fill="#f47230"><title>DeepSeek-Coder-1.3B (Q8_0) llama.cpp: 41.5 tok/s</title></path>
+<text x="632.9" y="277.3" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">41.5</text>
+<text x="622.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">DS 1.3B</text>
+<path d="M664.3,330.0 V272.1 Q664.3,268.1 668.3,268.1 H679.2 Q683.2,268.1 683.2,272.1 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-1.5B neoncoder: 53.8 tok/s</title></path>
+<text x="673.7" y="263.1" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">53.8</text>
+<path d="M685.2,330.0 V267.0 Q685.2,263.0 689.2,263.0 H700.0 Q704.0,263.0 704.0,267.0 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-1.5B llama.cpp: 58.2 tok/s</title></path>
+<text x="694.6" y="258.0" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">58.2</text>
+<text x="684.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1.5B</text>
+<path d="M726.0,330.0 V299.8 Q726.0,295.8 730.0,295.8 H740.8 Q744.8,295.8 744.8,299.8 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-3B neoncoder: 29.7 tok/s</title></path>
+<text x="735.4" y="290.8" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">29.7</text>
+<path d="M746.8,330.0 V298.7 Q746.8,294.7 750.8,294.7 H761.7 Q765.7,294.7 765.7,298.7 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-3B llama.cpp: 30.7 tok/s</title></path>
+<text x="756.2" y="289.7" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">30.7</text>
+<text x="745.8" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">3B</text>
+<path d="M787.7,330.0 V318.7 Q787.7,314.7 791.7,314.7 H802.5 Q806.5,314.7 806.5,318.7 V330.0 Z" fill="#257de0"><title>Qwen2.5-Coder-7B neoncoder: 13.3 tok/s</title></path>
+<text x="797.1" y="309.7" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">13.3</text>
+<path d="M808.5,330.0 V318.1 Q808.5,314.1 812.5,314.1 H823.3 Q827.3,314.1 827.3,318.1 V330.0 Z" fill="#f47230"><title>Qwen2.5-Coder-7B llama.cpp: 13.9 tok/s</title></path>
+<text x="817.9" y="309.1" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">13.9</text>
+<text x="807.5" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">7B</text>
+<path d="M849.3,330.0 V322.2 Q849.3,318.2 853.3,318.2 H864.2 Q868.2,318.2 868.2,322.2 V330.0 Z" fill="#257de0"><title>GLM-4-9B-0414 neoncoder: 10.3 tok/s</title></path>
+<text x="858.7" y="313.2" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">10.3</text>
+<path d="M870.2,330.0 V321.5 Q870.2,317.5 874.2,317.5 H885.0 Q889.0,317.5 889.0,321.5 V330.0 Z" fill="#f47230"><title>GLM-4-9B-0414 llama.cpp: 10.9 tok/s</title></path>
+<text x="879.6" y="312.5" fill="#191919" font-size="10" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">10.9</text>
 <text x="869.2" y="346.0" fill="#666666" font-size="11" font-weight="400" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">GLM-4-9B-0414</text>
 <line x1="530" x2="900" y1="330" y2="330" stroke="#666666" stroke-width="1"/>
 <text x="20.0" y="406.0" fill="#666666" font-size="11" font-weight="400" text-anchor="start" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">MacBook Air (M1, 2020), 16 GB, 512 GB SSD, macOS 27.2.1 - 4 threads - best of 3-6 alternating runs</text>

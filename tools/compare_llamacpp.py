@@ -62,30 +62,30 @@ def wait_quiet(min_idle=85.0, timeout=600):
 
 
 def speed(a, M):
-    """Alternates the two engines for a.rounds rounds, each after waiting for a quiet machine."""
-    ours_runs, ref_runs = {"pp": [], "tg": []}, {"pp": [], "tg": []}
-    for r in range(a.rounds):
-        wait_quiet()
-        print(f"  speed round {r + 1}: neoncoder", flush=True)
+    """Per engine: one warm-up run, then a.rounds runs back to back; the best run is reported
+    (interference only slows a run down). Engines run one after the other, not interleaved, so a
+    model that barely fits in memory isn't evicted by the other engine between runs."""
+    def ours():
         out = run([os.path.join(ROOT, "bench_model"), M, str(a.threads), str(a.reps)]).stdout
-        for test, mean in re.findall(r"\| (pp512|tg128)\s*\|\s*([\d.]+) ±", out):
-            ours_runs[test[:2]].append(float(mean))
-        wait_quiet()
-        print(f"  speed round {r + 1}: llama.cpp", flush=True)
+        return {t[:2]: float(v) for t, v in re.findall(r"\| (pp512|tg128)\s*\|\s*([\d.]+) ±", out)}
+
+    def ref():
         js = json.loads(run([a.llama_bench, "-m", M, "-p", "512", "-n", "128", "-t", str(a.threads),
                              "-r", str(a.reps), "-o", "json"]).stdout)
-        for x in js:
-            ref_runs["pp" if x["n_prompt"] > 0 else "tg"].append(x["avg_ts"])
+        return {("pp" if x["n_prompt"] > 0 else "tg"): x["avg_ts"] for x in js}
 
-    # Interference only ever slows a run down, so each engine's best round is the fairest estimate.
-    def summarize(runs):
-        d = {}
-        for k, v in runs.items():
-            d[k] = max(v)
-            d[k + "_rounds"] = v
-        return d
-
-    return summarize(ours_runs), summarize(ref_runs)
+    result = []
+    for name, fn in (("neoncoder", ours), ("llama.cpp", ref)):
+        wait_quiet()
+        print(f"  speed: {name} (warm-up + {a.rounds} rounds)", flush=True)
+        fn()
+        runs = {"pp": [], "tg": []}
+        for _ in range(a.rounds):
+            r = fn()
+            for k in runs:
+                runs[k].append(r[k])
+        result.append({**{k: max(v) for k, v in runs.items()}, **{k + "_rounds": v for k, v in runs.items()}})
+    return result[0], result[1]
 
 
 def rss_and_load(cmd, parse_load):
@@ -206,6 +206,44 @@ def greedy(a, M, tmp):
     return out
 
 
+def speculative(a, M, tmp):
+    """Plain vs --draft greedy generation on the chat prompts: tok/s, acceptance, identical output."""
+    out = []
+    render = chat_template(M) if a.llama_spec else None
+    D = os.path.abspath(a.draft)
+    tps = lambda s: float(re.search(r"generated \d+ tokens, ([\d.]+) tok/s", s).group(1))
+    for prompt in CHAT_PROMPTS:
+        base = [os.path.join(ROOT, "neoncoder"), "-m", M, "--chat", "-p", prompt, "-n", str(a.gen), "--ids",
+                "-t", str(a.threads)]
+        wait_quiet()
+        p = run(base)
+        drafted, llama = [], []
+        # Alternate the engines so slow-downs (heat, background work) hit both alike; keep each one's best run.
+        for _ in range(a.rounds):
+            q = run(base + ["--draft", D, "--draft-n", str(a.draft_n)])
+            drafted.append(q)
+            if a.llama_spec:
+                # -p, not -f: llama.cpp drops a prompt file's final newline, which changes the prompt.
+                l = run([a.llama_spec, "-m", M, "-md", D, "--spec-type", "draft-simple",
+                         "--spec-draft-n-max", str(a.draft_n), "--spec-draft-n-min", "0", "-p", render(prompt),
+                         "-n", str(a.gen), "-t", str(a.threads), "-tb", str(a.threads), "-c", "4096",
+                         "--temp", "0", "--top-k", "1", "-ngl", "0", "-ngld", "0"])
+                llama.append(float(re.search(r"decoded +\d+ tokens in +[\d.]+ seconds, speed: +([\d.]+)",
+                                             l.stdout + l.stderr).group(1)))
+        q = max(drafted, key=lambda x: tps(x.stderr))
+        acc = re.search(r"(\d+) of (\d+) proposed tokens accepted", q.stderr)
+        r = {"prompt": prompt, "plain_tps": tps(p.stderr), "draft_tps": tps(q.stderr),
+             "draft_rounds": [tps(x.stderr) for x in drafted],
+             "accepted": int(acc.group(1)), "proposed": int(acc.group(2)),
+             "identical": all(x.stdout == p.stdout for x in drafted)}
+        if llama:
+            r["llamacpp_draft_tps"], r["llamacpp_draft_rounds"] = max(llama), llama
+        out.append(r)
+        print(f"  speculative: {prompt[:40]:40s} {r['plain_tps']:.1f} -> {r['draft_tps']:.1f} tok/s, "
+              f"{r['accepted']}/{r['proposed']} accepted, identical: {r['identical']}", flush=True)
+    return {"draft": os.path.basename(os.path.dirname(os.path.abspath(a.draft))), "k": a.draft_n, "prompts": out}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -219,6 +257,11 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--accuracy-text", help="tokenize this text file for the accuracy check instead of tools/verify/ids.txt")
     ap.add_argument("--speed-only", action="store_true", help="update only the speed numbers of an existing entry")
+    ap.add_argument("--no-accuracy", action="store_true",
+                    help="update speed, load time and memory of an existing entry, keeping its accuracy/greedy results")
+    ap.add_argument("--draft", help="also measure speculative decoding with this draft model")
+    ap.add_argument("--draft-n", type=int, default=4)
+    ap.add_argument("--llama-spec", help="PATH/llama-speculative-simple, to measure llama.cpp's speculative decoding too")
     ap.add_argument("--out", default=os.path.join(ROOT, "docs", "benchmarks.json"))
     a = ap.parse_args()
     M = os.path.abspath(a.model)
@@ -231,6 +274,20 @@ def main():
         entry["llamacpp"].update(s_ll)
         json.dump(data, open(a.out, "w"), indent=1)
         print(json.dumps({"neoncoder": s_nc, "llamacpp": s_ll}, indent=1))
+        return
+    if a.no_accuracy:
+        print(f"{a.name} (speed, load time, memory):", flush=True)
+        entry = next(m for m in data["models"] if m["name"] == a.name)
+        with tempfile.TemporaryDirectory() as tmp:
+            s_nc, s_ll = speed(a, M)
+            (rss_nc, load_nc), (rss_ll, load_ll) = footprint(a, M, tmp)
+            entry["neoncoder"] = dict(s_nc, load_s=load_nc, peak_rss_gb=rss_nc)
+            entry["llamacpp"] = dict(s_ll, load_s=load_ll, peak_rss_gb=rss_ll)
+            entry.pop("speed_note", None)
+            if a.draft:
+                entry["speculative"] = speculative(a, M, tmp)
+        json.dump(data, open(a.out, "w"), indent=1)
+        print(json.dumps({k: entry[k] for k in ("neoncoder", "llamacpp")}, indent=1))
         return
     with tempfile.TemporaryDirectory() as tmp:
         print(f"{a.name}:", flush=True)

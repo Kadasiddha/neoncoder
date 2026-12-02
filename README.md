@@ -48,8 +48,21 @@ server work and are checked against independent references (see
 - [x] Quantized kernels, NEON with plain-C references, multi-threaded:
       Q4_0, Q4_1, Q8_0 and Q6_K weights, each with fp32 or int8 activations
       (`SDOT`, with a fallback for CPUs without it).
-      Weight blocks are byte-compatible with GGUF, so weights are used in
-      place from the memory-mapped file.
+      The GGUF file is memory-mapped; weight blocks are byte-compatible with
+      GGUF, so `--precise` reads them straight from the mapping.
+- [x] Repacked int8 kernels (`src/kernels/q4x4.c`): when an int8 context is
+      created, Q4_0 and Q8_0 matrices are repacked in place into a 4-row
+      interleaved layout (same size, written into private copies of the file
+      pages, so memory still holds one copy). One lane-broadcast `SDOT` then
+      multiplies 4 rows by 4 activations, in 4-row x 8-token tiles: batched
+      matmuls run ~1.5-2.1x faster than the row-at-a-time kernels. Q/K/V and
+      gate/up are computed in one thread-pool dispatch each. A repacked model
+      can't also serve `--precise`; load it again for that.
+- [x] Speculative decoding (`src/spec.c`): `--draft small.gguf` lets a smaller
+      model of the same family propose `--draft-n` tokens (default 4) that the
+      target checks in one batch. Greedy only; the output is identical to
+      plain greedy decoding (tested token for token, including context-limit
+      and all-rejected cases).
 - [x] Persistent thread pool (`src/pool.c`): workers spin briefly between
       calls and then sleep; rows are handed out dynamically so slower
       efficiency cores don't hold up the rest.
@@ -93,7 +106,7 @@ server work and are checked against independent references (see
 ## neoncoder vs llama.cpp
 
 > **Test machine:** MacBook Air (M1, 2020; MacBookAir10,1), 16 GB memory,
-> 512 GB SSD, macOS 27.2.1, on AC power. Both engines use 4 threads (the
+> 512 GB SSD, macOS 27.2.1, Low Power Mode off. Both engines use 4 threads (the
 > M1's performance cores). Other machines will give different numbers.
 
 <picture>
@@ -113,14 +126,13 @@ percentages are neoncoder as a share of llama.cpp):
 
 | Model | Quant | File | Prompt pp512, tok/s<br>neoncoder / llama.cpp | Generation tg128, tok/s<br>neoncoder / llama.cpp | Load time<br>neoncoder / llama.cpp | Peak memory<br>neoncoder / llama.cpp |
 |---|---|---|---|---|---|---|
-| Qwen2.5-Coder-0.5B | Q4_0 | 0.43 GB | 499 / 953 (52%) | 132.2 / 151.8 (87%) | 0.03 s / 0.29 s | 0.38 GB / 0.83 GB |
-| Qwen2.5-Coder-1.5B | Q4_0 | 1.07 GB | 164 / 295 (56%) | 51.0 / 58.8 (87%) | 0.03 s / 0.46 s | 0.96 GB / 2.05 GB |
-| Qwen2.5-Coder-3B | Q4_0 | 2.00 GB | 74 / 145 (51%) | 26.6 / 30.3 (88%) | 0.05 s / 0.87 s | 1.85 GB / 3.87 GB |
-| Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 28 / 66 (42%) | 12.9 / 13.8 (94%) | 0.05 s / 3.16 s | 4.15 GB / 8.26 GB |
-| DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 182 / 309 (59%) | 38.7 / 38.5 (100%) | 0.01 s / 1.50 s | 1.38 GB / 3.14 GB |
-| GLM-4-9B-0414 ¹ | Q4_0 | 5.48 GB | 21 / 40 (52%) | 9.5 / 10.8 (88%) | 0.06 s / 4.41 s | 5.17 GB / 9.43 GB |
+| Qwen2.5-Coder-0.5B | Q4_0 | 0.43 GB | 900 / 1090 (83%) | 146.7 / 152.2 (96%) | 0.09 s / 0.28 s | 0.38 GB / 0.83 GB |
+| Qwen2.5-Coder-1.5B | Q4_0 | 1.07 GB | 262 / 274 (96%) | 53.8 / 58.2 (92%) | 0.16 s / 0.45 s | 0.96 GB / 2.05 GB |
+| Qwen2.5-Coder-3B | Q4_0 | 2.00 GB | 117 / 130 (90%) | 29.7 / 30.7 (97%) | 0.31 s / 0.84 s | 1.85 GB / 3.87 GB |
+| Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 45 / 55 (81%) | 13.3 / 13.9 (96%) | 0.69 s / 1.64 s | 4.15 GB / 8.72 GB |
+| DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 282 / 249 (113%) | 42.5 / 41.5 (102%) | 0.25 s / 1.57 s | 1.38 GB / 3.14 GB |
+| GLM-4-9B-0414 | Q4_0 | 5.48 GB | 30 / 38 (80%) | 10.3 / 10.9 (94%) | 2.04 s / 4.23 s | 5.14 GB / 8.96 GB |
 
-¹ GLM-4-9B: the engines were measured back to back after a warm-up rather than alternated, because alternating evicted the 5.5 GB model from memory on this 16 GB machine (llama.cpp peaks at 9.4 GB on it).
 
 **Accuracy** — logits for a 34-token code prompt compared with an exact
 float64 computation of the same quantized model ("error" is relative RMS
@@ -138,16 +150,33 @@ by token on 5 prompts (both engines tokenized every prompt identically):
 | GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
 
 
+### Speculative decoding
+
+Qwen2.5-Coder-7B with Qwen2.5-Coder-0.5B as the draft (`--draft-n 4`),
+greedy, 4 chat prompts, 128 tokens each, tok/s (best of 3):
+
+| Prompt | neoncoder plain | neoncoder + draft | llama.cpp + draft | Draft tokens accepted (neoncoder) | Same text as plain greedy |
+|---|---|---|---|---|---|
+| C: reverse a string | 13.4 | 16.4 | 16.5 | 97 / 128 | yes |
+| Explain a mutex (prose) | 13.2 | 9.2 | 9.8 | 26 / 64 | yes |
+| Python: is_prime | 13.3 | 17.2 | 19.1 | 102 / 116 | yes |
+| bash: count lines | 13.3 | 18.1 | 17.4 | 99 / 124 | yes |
+
+llama.cpp also has speculative decoding. Run with the same draft model, k, prompt bytes and thread count (`llama-speculative-simple --spec-type draft-simple --spec-draft-n-max 4`), alternating engines, best of 3: the two are within about 10% of each other on every prompt (neoncoder 4% ahead on the bash prompt, even on C, 6% and 10% behind on the mutex and Python prompts). Both engines generated the same text.
+
 **What this shows**
 
-- **Generation speed is close:** 87-94% of llama.cpp on Qwen (closest on the
-  7B, the main target), 88% on GLM-4-9B, and on par on DeepSeek-Coder (Q8_0).
-- **Prompt processing is about half as fast** (42-59%). This is the main
-  remaining gap: llama.cpp's batched matrix kernels are more heavily tuned.
-- **Startup and memory:** neoncoder memory-maps the weights and uses them in
-  place, so it loads in ~0.05 s and uses about half the memory (on the 7B:
-  0.05 s vs 3.2 s, 4.2 GB vs 8.3 GB peak; on GLM-4-9B: 5.2 GB vs 9.4 GB,
-  which is the difference between fitting comfortably on a 16 GB Mac or not).
+- **Generation speed:** 92-102% of llama.cpp single-model generation.
+  Single-token generation is bound by memory bandwidth, and neoncoder's matvec reaches about 54 GB/s of the M1's ~68 GB/s; on DeepSeek-Coder's Q8_0 weights it is slightly faster than llama.cpp.
+- **Prompt processing:** 80-113% of llama.cpp. Weights are repacked into 4-row groups at load so one int8 dot-product kernel serves 4 rows x up to 8 tokens from registers; DeepSeek-Coder (Q8_0) is faster than llama.cpp, the Q4_0 models 80-96%. llama.cpp's
+  batched kernels are still faster on most models.
+- **Speculative decoding** makes the 7B generate 1.2-1.4x faster on
+  code with identical output (it is slower on short prose answers, where the
+  draft guesses poorly). llama.cpp's speculative decoding gives about the
+  same speed-up, so the two engines stay close.
+- **Startup and memory:** neoncoder memory-maps the file and repacks the
+  int8 matrices in place at start-up, so it holds one copy of the weights:
+  peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B). Load time includes repacking: 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
 - **Accuracy is on par, and `--precise` is far closer:** the default int8
   mode is as close to exact math as llama.cpp's default (lower KL divergence
   on Qwen 0.5B and 7B, DeepSeek-Coder and GLM-4, slightly higher on Qwen
@@ -159,9 +188,12 @@ by token on 5 prompts (both engines tokenized every prompt identically):
 **How it was measured:** `tools/compare_llamacpp.py` (speed via
 `bench_model` and `llama-bench`, pp512 / tg128; llama.cpp b12845, CPU
 backend, default settings for speed and accuracy, plus `--no-fa`/fp32-KV
-"exact" settings for accuracy). The two engines were alternated 3-6 times
-per model and each engine's best run is reported, because background
-activity on a laptop only ever slows a run down. Raw numbers, including
+"exact" settings for accuracy). For each engine: one warm-up run, then 3
+runs back to back, and the best run is reported, because background
+activity on a laptop only ever slows a run down. The engines run one after
+the other rather than interleaved, so a model that barely fits in memory
+isn't evicted by the other engine between runs. MacBook Air (M1, 2020),
+16 GB, 512 GB SSD, macOS 27.2.1, Low Power Mode off, 4 threads. Raw numbers, including
 every run, are in [`docs/benchmarks.json`](docs/benchmarks.json).
 
 ## Testing
@@ -228,17 +260,22 @@ memory, accuracy and greedy-output comparisons on four model sizes.
 ### Kernel speed
 
 MacBook Air M1 (16 GB; 4 performance + 4 efficiency cores, ~68 GB/s
-memory), idle machine, Qwen2.5-7B layer shapes, best thread count; int8 times include
+memory), idle machine, Qwen2.5-7B layer shapes, 4 threads unless noted; int8 times include
 quantizing the activations (`bench_q4_matmul`):
 
-| Layer | fp32 activations | int8 activations + `SDOT` |
-|---|---|---|
-| 512 x 3584 (K/V projection), 1 token | 44 us | 14 us |
-| 18944 x 3584 (MLP), 1 token | 1.4 ms | 0.71-0.74 ms (~52 GB/s) |
-| 18944 x 3584 (MLP), 8 tokens | 10.5 ms | 3.2 ms (~335 GFLOP/s) |
+| Layer | fp32 activations | int8 activations + `SDOT` | int8, weights repacked in 4-row groups (used by the model) |
+|---|---|---|---|
+| 512 x 3584 (K/V projection), 1 token | 48 us | 15 us | |
+| 18944 x 3584 (MLP), 1 token | 1.8 ms | 0.73 ms (~52 GB/s) | 0.71 ms (~54 GB/s) |
+| 18944 x 3584 (MLP), 5 tokens (speculative verify) | | 2.6 ms | 1.19 ms |
+| 18944 x 3584 (MLP), 8 tokens | 11.0 ms (8 threads) | 1.9 ms (8 threads) | 1.64 ms (~660 GFLOP/s) |
 
-Single-token matvec on the int8 path reaches ~75-80% of the M1's memory
-bandwidth on 4 threads, so it is now limited by memory, not compute.
+Single-token matvec on the int8 path reaches ~80% of the M1's memory
+bandwidth on 4 threads, so it is limited by memory, not compute. With
+repacked weights, 5 tokens cost 1.7x one token rather than 5x, which is what
+makes speculative decoding pay off. Each token count from 1 to 8 has its own
+compiled kernel so the accumulators stay in registers; before that, batches
+of 2-7 tokens took up to 40% longer (5 tokens: 1.63 ms).
 
 ### Known limits found in testing
 
@@ -293,8 +330,22 @@ make run             # kernel benchmarks
 ```
 
 `./neoncoder` with no arguments lists its options (`-n`, `-t`, `-c`,
-`--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`, `--ids`);
-`./neoncoder --version` shows the build (compiler, `SDOT` on/off).
+`--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`, `--ids`, `--draft`,
+`--draft-n`); `./neoncoder --version` shows the build (compiler, `SDOT`
+on/off).
+
+### Speculative decoding
+
+```sh
+./neoncoder -m models/qwen2.5-coder-7b-q4_0/model.gguf \
+  --draft models/qwen2.5-coder-0.5b-q4_0/model.gguf --draft-n 4 \
+  --chat -p "Write a C function that reverses a singly linked list"
+```
+
+The draft must be a smaller model with the same vocabulary (e.g. another
+size of the same family); it's checked at load. Greedy decoding only
+(`--temp 0`, the default); the output is exactly what the target alone would
+produce, and the last line reports how many drafted tokens were accepted.
 
 ### Local API server
 

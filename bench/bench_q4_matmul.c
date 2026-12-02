@@ -11,6 +11,7 @@
 #include "../src/kernels/q4_matmul.h"
 #include "../src/kernels/q4q8.h"
 #include "../src/kernels/q8q8.h"
+#include "../src/kernels/q4x4.h"
 #include <string.h>
 
 static double now_sec(void) {
@@ -34,6 +35,19 @@ static double run(const q4_block_t *w, int rows, const float *x, int n, float *y
 }
 
 /* Includes quantizing the activations, which a real forward pass pays once per input. */
+/* Same as run_q8 on weights repacked into 4-row groups (what the model uses for Q4_0). */
+static double run_x4(const q4x4_block_t *w, int rows, const float *x, q8_block_t *xq, int n,
+                     float *y, q4_pool_t *pool, int iters) {
+    q8_quantize_neon(x, n, COLS, xq);
+    q4x4q8_matmul_neon(w, rows, COLS, xq, n, y, pool);
+    double t0 = now_sec();
+    for (int i = 0; i < iters; i++) {
+        q8_quantize_neon(x, n, COLS, xq);
+        q4x4q8_matmul_neon(w, rows, COLS, xq, n, y, pool);
+    }
+    return (now_sec() - t0) / iters;
+}
+
 static double run_q8(const q4_block_t *w, int rows, const float *x, q8_block_t *xq, int n,
                      float *y, q4_pool_t *pool, int iters) {
     q8_quantize_neon(x, n, COLS, xq);
@@ -134,6 +148,20 @@ int main(int argc, char **argv) {
     printf("matmul %5dx%d n=%d   threads=%-2d %9.1f us %9.1f us %7.2fx   (%.0f GFLOP/s int8)\n",
            ROWS, COLS, max_n, ncpu, f * 1e6, q * 1e6, f / q,
            2.0 * ROWS * COLS * max_n / q / 1e9);
+
+    /* Repacked weights (the model's int8 path) on 4 threads, for every token count up to 8. */
+    q4x4_block_t *wx = malloc(q4x4_bytes(ROWS, COLS));
+    if (wx) {
+        q4x4_repack(w, ROWS, COLS, wx, 0, ROWS);
+        printf("repacked 4-row groups, int8 acts, threads=4:\n");
+        for (int n = 1; n <= max_n; n++) {
+            double r = run_x4(wx, ROWS, x, xq, n, y, pools[2], n == 1 ? 50 : 20);
+            double ru = run_q8(w, ROWS, x, xq, n, y, pools[2], n == 1 ? 50 : 20);
+            printf("matmul %5dx%d n=%d   %9.1f us (unpacked %9.1f us)  %6.0f GFLOP/s  %5.1f GB/s\n", ROWS, COLS,
+                   n, r * 1e6, ru * 1e6, 2.0 * ROWS * COLS * n / r / 1e9, wbytes / r / 1e9);
+        }
+        free(wx);
+    }
     free(xq);
 
     for (int i = 0; i < nconf; i++) q4_pool_destroy(pools[i]);

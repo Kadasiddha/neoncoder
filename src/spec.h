@@ -11,7 +11,11 @@
  * its own next token. Because batched and token-by-token evaluation give
  * bitwise identical logits, the output equals plain greedy decoding of the
  * target. Both contexts must already hold the same prompt, and the target's
- * logits for the next token must be current (nc_eval of the prompt).
+ * logits for the next token must be current (nc_eval of the prompt). If the
+ * caches can't be kept in step (different n_ctx, or the target picks an id
+ * outside the draft's vocabulary) the rest is decoded without the draft. On
+ * return the target cache holds the prompt plus the emitted tokens except
+ * possibly the last one.
  */
 typedef struct {
     int rounds, proposed, accepted;

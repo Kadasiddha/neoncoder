@@ -89,25 +89,36 @@ static inline __attribute__((always_inline)) void micro_n(const void *wgv, int n
     for (int t = 0; t < nt; t++) vst1q_f32(y + (size_t)t * rows, acc[t]);
 }
 
-/* Constant token counts and weight kinds let the compiler keep all accumulators in registers. */
-static void micro4_full(const void *wg, int nb, const q8_block_t *x, float *y, int rows) {
-    micro_n(wg, nb, x, TILE_T, y, rows, 0);
-}
-static void micro8_full(const void *wg, int nb, const q8_block_t *x, float *y, int rows) {
-    micro_n(wg, nb, x, TILE_T, y, rows, 1);
-}
+/*
+ * One specialization per token count and weight kind: with nt a constant the
+ * compiler keeps every accumulator in a register (a variable nt spills them).
+ */
+#define MICRO(NT)                                                                                      \
+    static void micro4_##NT(const void *wg, int nb, const q8_block_t *x, float *y, int rows) {        \
+        micro_n(wg, nb, x, NT, y, rows, 0);                                                            \
+    }                                                                                                  \
+    static void micro8_##NT(const void *wg, int nb, const q8_block_t *x, float *y, int rows) {        \
+        micro_n(wg, nb, x, NT, y, rows, 1);                                                            \
+    }
+MICRO(1)
+MICRO(2)
+MICRO(3)
+MICRO(4)
+MICRO(5)
+MICRO(6)
+MICRO(7)
+MICRO(8)
+#undef MICRO
+
+typedef void (*micro_fn)(const void *, int, const q8_block_t *, float *, int);
+static const micro_fn micro_q4[TILE_T + 1] = {0, micro4_1, micro4_2, micro4_3, micro4_4,
+                                               micro4_5, micro4_6, micro4_7, micro4_8};
+static const micro_fn micro_q8[TILE_T + 1] = {0, micro8_1, micro8_2, micro8_3, micro8_4,
+                                               micro8_5, micro8_6, micro8_7, micro8_8};
+_Static_assert(TILE_T == 8, "one micro-kernel per token count up to TILE_T");
 
 static void micro(const void *wg, int nb, const q8_block_t *x, int nt, float *y, int rows, int q8) {
-    if (nt == TILE_T) {
-        if (q8) micro8_full(wg, nb, x, y, rows);
-        else micro4_full(wg, nb, x, y, rows);
-    } else if (nt == 1) {
-        if (q8) micro_n(wg, nb, x, 1, y, rows, 1);
-        else micro_n(wg, nb, x, 1, y, rows, 0);
-    } else {
-        if (q8) micro_n(wg, nb, x, nt, y, rows, 1);
-        else micro_n(wg, nb, x, nt, y, rows, 0);
-    }
+    (q8 ? micro_q8 : micro_q4)[nt](wg, nb, x, y, rows);
 }
 
 size_t q8x4_bytes(int rows, int cols) { return sizeof(q8x4_block_t) * (size_t)(rows / 4) * (size_t)(cols / 32); }
