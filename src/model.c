@@ -244,7 +244,8 @@ struct nc_ctx {
     const nc_model_t *m;
     int n_ctx, pos, precise;
     q4_pool_t *pool;
-    float *k_cache, *v_cache; /* [layer][pos][kvd] */
+    void *k_cache, *v_cache;  /* [layer][pos][kvd]: fp32 for precise contexts, else fp16 */
+    int kv16;                 /* K/V cache entries are fp16 (int8 contexts) */
     float *x, *h, *q, *k, *v, *att, *gate, *up;
     q8_block_t *xq;
     float *rope_cos, *rope_sin; /* [n_ctx][head_dim / 2] */
@@ -332,8 +333,10 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     int d = m->d_model, f = m->d_ff, kvd = m->n_head_kv * m->head_dim;
     size_t cache = (size_t)m->n_layer * n_ctx * kvd;
     int nth = q4_pool_size(c->pool);
-    c->k_cache = malloc(sizeof(float) * cache);
-    c->v_cache = malloc(sizeof(float) * cache);
+    c->kv16 = !precise;
+    size_t kv_elt = c->kv16 ? sizeof(float16_t) : sizeof(float);
+    c->k_cache = malloc(kv_elt * cache);
+    c->v_cache = malloc(kv_elt * cache);
     c->x = malloc(sizeof(float) * BATCH * d);
     c->h = malloc(sizeof(float) * BATCH * d);
     c->q = malloc(sizeof(float) * BATCH * d);
@@ -360,7 +363,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
         !c->att || !c->gate || !c->up || !c->xq || !c->rope_cos || !c->rope_sin || !c->scores ||
         !c->attn_acc || !c->attn_ms || !c->part_a || !c->part_ms || !c->logits) {
         set_err(err, errlen, "out of memory (KV cache needs %.1f MB for n_ctx %d)",
-                2.0 * sizeof(float) * (double)cache / 1e6, n_ctx);
+                2.0 * (double)kv_elt * (double)cache / 1e6, n_ctx);
         nc_ctx_free(c);
         return NULL;
     }
@@ -569,35 +572,81 @@ static void softmax_exp(float *s, int len, float *max_out, float *sum_out) {
 static inline float exp1(float x) { return vgetq_lane_f32(exp_f32(vdupq_n_f32(x)), 0); }
 
 /*
+ * K/V cache access. Int8 contexts store the cache as fp16 (half the memory
+ * and bandwidth); precise contexts keep fp32. Attention always computes in
+ * fp32: fp16 entries are widened on load. Every function taking `f16` is
+ * always inlined with a constant flag, so each cache type gets its own code
+ * and the fp32 path compiles to exactly the plain loads.
+ */
+#define KV_INLINE static inline __attribute__((always_inline))
+
+/* Address of element i of a cache array. */
+KV_INLINE const void *kv_at(const void *p, size_t i, int f16) {
+    return (const char *)p + i * (f16 ? sizeof(float16_t) : sizeof(float));
+}
+
+/* Elements [i, i+4) as fp32. */
+KV_INLINE float32x4_t kv_ld4(const void *p, size_t i, int f16) {
+    if (f16) return vcvt_f32_f16(vld1_f16((const float16_t *)p + i));
+    return vld1q_f32((const float *)p + i);
+}
+
+/* Elements [i, i+16) as fp32. */
+KV_INLINE void kv_ld16(const void *p, size_t i, int f16, float32x4_t v[4]) {
+    if (f16) {
+        const float16_t *h = (const float16_t *)p + i;
+        float16x8_t a = vld1q_f16(h), b = vld1q_f16(h + 8);
+        v[0] = vcvt_f32_f16(vget_low_f16(a));
+        v[1] = vcvt_high_f32_f16(a);
+        v[2] = vcvt_f32_f16(vget_low_f16(b));
+        v[3] = vcvt_high_f32_f16(b);
+        return;
+    }
+    const float *f = (const float *)p + i;
+    v[0] = vld1q_f32(f); v[1] = vld1q_f32(f + 4); v[2] = vld1q_f32(f + 8); v[3] = vld1q_f32(f + 12);
+}
+
+/* Stores n fp32 values (n a multiple of 8) at element `base` of a cache array, rounding to nearest for fp16. */
+static void kv_store(void *cache, size_t base, const float *src, size_t n, int f16) {
+    if (!f16) {
+        memcpy((float *)cache + base, src, sizeof(float) * n);
+        return;
+    }
+    float16_t *d = (float16_t *)cache + base;
+    for (size_t i = 0; i < n; i += 8)
+        vst1q_f16(d + i, vcvt_high_f16_f32(vcvt_f16_f32(vld1q_f32(src + i)), vld1q_f32(src + i + 4)));
+}
+
+/*
  * Attention dot products. Every (query, position) pair is one float32x4
  * accumulator over head_dim in ascending order, then a horizontal add, in all
  * three helpers, so a score never depends on how pairs are tiled.
  */
-static inline float qk1(const float *q, const float *k, int hd) {
+KV_INLINE float qk1(const float *q, const void *k, int hd, int f16) {
     float32x4_t s = vdupq_n_f32(0.0f);
-    for (int i = 0; i < hd; i += 4) s = vfmaq_f32(s, vld1q_f32(q + i), vld1q_f32(k + i));
+    for (int i = 0; i < hd; i += 4) s = vfmaq_f32(s, vld1q_f32(q + i), kv_ld4(k, (size_t)i, f16));
     return vaddvq_f32(s);
 }
 
-static inline void qk1x4(const float *q, const float *k, size_t ks, int hd, float out[4]) {
+KV_INLINE void qk1x4(const float *q, const void *k, size_t ks, int hd, float out[4], int f16) {
     float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
     for (int i = 0; i < hd; i += 4) {
         float32x4_t qv = vld1q_f32(q + i);
-        s0 = vfmaq_f32(s0, qv, vld1q_f32(k + i));
-        s1 = vfmaq_f32(s1, qv, vld1q_f32(k + ks + i));
-        s2 = vfmaq_f32(s2, qv, vld1q_f32(k + 2 * ks + i));
-        s3 = vfmaq_f32(s3, qv, vld1q_f32(k + 3 * ks + i));
+        s0 = vfmaq_f32(s0, qv, kv_ld4(k, (size_t)i, f16));
+        s1 = vfmaq_f32(s1, qv, kv_ld4(k, ks + i, f16));
+        s2 = vfmaq_f32(s2, qv, kv_ld4(k, 2 * ks + i, f16));
+        s3 = vfmaq_f32(s3, qv, kv_ld4(k, 3 * ks + i, f16));
     }
     out[0] = vaddvq_f32(s0); out[1] = vaddvq_f32(s1); out[2] = vaddvq_f32(s2); out[3] = vaddvq_f32(s3);
 }
 
-static inline void qk4x4(const float *const *q, const float *k, size_t ks, int hd, float out[4][4]) {
+KV_INLINE void qk4x4(const float *const *q, const void *k, size_t ks, int hd, float out[4][4], int f16) {
     float32x4_t s[4][4];
     for (int a = 0; a < 4; a++)
         for (int b = 0; b < 4; b++) s[a][b] = vdupq_n_f32(0.0f);
     for (int i = 0; i < hd; i += 4) {
-        float32x4_t kv[4] = {vld1q_f32(k + i), vld1q_f32(k + ks + i), vld1q_f32(k + 2 * ks + i),
-                             vld1q_f32(k + 3 * ks + i)};
+        float32x4_t kv[4] = {kv_ld4(k, (size_t)i, f16), kv_ld4(k, ks + i, f16), kv_ld4(k, 2 * ks + i, f16),
+                             kv_ld4(k, 3 * ks + i, f16)};
         for (int a = 0; a < 4; a++) {
             float32x4_t qv = vld1q_f32(q[a] + i);
             for (int b = 0; b < 4; b++) s[a][b] = vfmaq_f32(s[a][b], qv, kv[b]);
@@ -615,9 +664,9 @@ static inline void qk4x4(const float *const *q, const float *k, size_t ks, int h
  * (query, position) pair is computed the same way however queries are
  * grouped, so results don't depend on the work split.
  */
-static void attn_partial(const float *const *q, const int *len, int nq, const float *kc,
-                         const float *vc, int kvd, int hd, float scale, int p0, int p1, float *sc,
-                         float *ms, float *a) {
+KV_INLINE void attn_partial_kv(const float *const *q, const int *len, int nq, const void *kc,
+                               const void *vc, int kvd, int hd, float scale, int p0, int p1, float *sc,
+                               float *ms, float *a, int f16) {
     int kf = 0;
     while (kf < nq && len[kf] <= p0) kf++;
     for (int k0 = kf; k0 < nq; k0 += 4) {
@@ -627,16 +676,16 @@ static void attn_partial(const float *const *q, const int *len, int nq, const fl
         int p = p0;
         for (; p + 4 <= lmax; p += 4) {
             float o[4][4];
-            if (kn == 4) qk4x4(q + k0, kc + (size_t)p * kvd, (size_t)kvd, hd, o);
+            if (kn == 4) qk4x4(q + k0, kv_at(kc, (size_t)p * kvd, f16), (size_t)kvd, hd, o, f16);
             else
-                for (int x = 0; x < kn; x++) qk1x4(q[k0 + x], kc + (size_t)p * kvd, (size_t)kvd, hd, o[x]);
+                for (int x = 0; x < kn; x++) qk1x4(q[k0 + x], kv_at(kc, (size_t)p * kvd, f16), (size_t)kvd, hd, o[x], f16);
             for (int x = 0; x < kn; x++)
                 for (int b = 0; b < 4; b++)
                     if (p + b < pe[x]) sc[(size_t)(k0 + x) * ATTN_CH + p + b - p0] = o[x][b] * scale;
         }
         for (int x = 0; x < kn; x++)
             for (int pp = p; pp < pe[x]; pp++)
-                sc[(size_t)(k0 + x) * ATTN_CH + pp - p0] = qk1(q[k0 + x], kc + (size_t)pp * kvd, hd) * scale;
+                sc[(size_t)(k0 + x) * ATTN_CH + pp - p0] = qk1(q[k0 + x], kv_at(kc, (size_t)pp * kvd, f16), hd, f16) * scale;
         for (int x = 0; x < kn; x++)
             softmax_exp(sc + (size_t)(k0 + x) * ATTN_CH, pe[x] - p0, &ms[2 * (k0 + x)], &ms[2 * (k0 + x) + 1]);
 
@@ -649,14 +698,14 @@ static void attn_partial(const float *const *q, const int *len, int nq, const fl
                 for (int x = 0; x < 4; x++)
                     for (int b = 0; b < 4; b++) r[x][b] = vdupq_n_f32(0.0f);
                 for (int pp = p0; pp < lmin; pp++) {
-                    const float *vp = vc + (size_t)pp * kvd + i;
-                    float32x4_t v0 = vld1q_f32(vp), v1 = vld1q_f32(vp + 4), v2 = vld1q_f32(vp + 8), v3 = vld1q_f32(vp + 12);
+                    float32x4_t v[4];
+                    kv_ld16(vc, (size_t)pp * kvd + i, f16, v);
                     for (int x = 0; x < 4; x++) {
                         float wx = w[x][pp];
-                        r[x][0] = vfmaq_n_f32(r[x][0], v0, wx);
-                        r[x][1] = vfmaq_n_f32(r[x][1], v1, wx);
-                        r[x][2] = vfmaq_n_f32(r[x][2], v2, wx);
-                        r[x][3] = vfmaq_n_f32(r[x][3], v3, wx);
+                        r[x][0] = vfmaq_n_f32(r[x][0], v[0], wx);
+                        r[x][1] = vfmaq_n_f32(r[x][1], v[1], wx);
+                        r[x][2] = vfmaq_n_f32(r[x][2], v[2], wx);
+                        r[x][3] = vfmaq_n_f32(r[x][3], v[3], wx);
                     }
                 }
                 for (int x = 0; x < 4; x++)
@@ -665,12 +714,13 @@ static void attn_partial(const float *const *q, const int *len, int nq, const fl
                 for (int x = 0; x < kn; x++) {
                     float32x4_t r0 = vdupq_n_f32(0.0f), r1 = r0, r2 = r0, r3 = r0;
                     for (int pp = p0; pp < lmin; pp++) {
-                        const float *vp = vc + (size_t)pp * kvd + i;
+                        float32x4_t v[4];
+                        kv_ld16(vc, (size_t)pp * kvd + i, f16, v);
                         float wx = w[x][pp];
-                        r0 = vfmaq_n_f32(r0, vld1q_f32(vp), wx);
-                        r1 = vfmaq_n_f32(r1, vld1q_f32(vp + 4), wx);
-                        r2 = vfmaq_n_f32(r2, vld1q_f32(vp + 8), wx);
-                        r3 = vfmaq_n_f32(r3, vld1q_f32(vp + 12), wx);
+                        r0 = vfmaq_n_f32(r0, v[0], wx);
+                        r1 = vfmaq_n_f32(r1, v[1], wx);
+                        r2 = vfmaq_n_f32(r2, v[2], wx);
+                        r3 = vfmaq_n_f32(r3, v[3], wx);
                     }
                     float *dst = a + (size_t)(k0 + x) * hd + i;
                     vst1q_f32(dst, r0); vst1q_f32(dst + 4, r1); vst1q_f32(dst + 8, r2); vst1q_f32(dst + 12, r3);
@@ -680,12 +730,29 @@ static void attn_partial(const float *const *q, const int *len, int nq, const fl
         for (int x = 0; x < kn; x++) {
             float *dst = a + (size_t)(k0 + x) * hd;
             for (int pp = lmin; pp < pe[x]; pp++) {
-                const float *vp = vc + (size_t)pp * kvd;
+                size_t vp = (size_t)pp * kvd;
                 float wx = w[x][pp];
-                for (int i = 0; i < hd; i += 4) vst1q_f32(dst + i, vfmaq_n_f32(vld1q_f32(dst + i), vld1q_f32(vp + i), wx));
+                for (int i = 0; i < hd; i += 4) vst1q_f32(dst + i, vfmaq_n_f32(vld1q_f32(dst + i), kv_ld4(vc, vp + i, f16), wx));
             }
         }
     }
+}
+
+static void attn_partial_f32(const float *const *q, const int *len, int nq, const void *kc, const void *vc,
+                             int kvd, int hd, float scale, int p0, int p1, float *sc, float *ms, float *a) {
+    attn_partial_kv(q, len, nq, kc, vc, kvd, hd, scale, p0, p1, sc, ms, a, 0);
+}
+
+static void attn_partial_f16(const float *const *q, const int *len, int nq, const void *kc, const void *vc,
+                             int kvd, int hd, float scale, int p0, int p1, float *sc, float *ms, float *a) {
+    attn_partial_kv(q, len, nq, kc, vc, kvd, hd, scale, p0, p1, sc, ms, a, 1);
+}
+
+/* attn_partial_kv for the context's cache type; kc/vc point at the item's first K/V element. */
+static void attn_partial(const nc_ctx_t *c, const float *const *q, const int *len, int nq, const void *kc,
+                         const void *vc, int kvd, int hd, float scale, int p0, int p1, float *sc, float *ms,
+                         float *a) {
+    (c->kv16 ? attn_partial_f16 : attn_partial_f32)(q, len, nq, kc, vc, kvd, hd, scale, p0, p1, sc, ms, a);
 }
 
 /* Folds one chunk's partial (pm, ps, pa) into the running (M, S, A); `first` initializes it. */
@@ -748,10 +815,10 @@ static void attn_worker(void *arg, int ith, int nth) {
         const float *q[ATTN_TB * 64];
         int len[ATTN_TB * 64];
         int nq = attn_queries(j, t0, nt, h0, hpi, q, len);
-        const float *kc = c->k_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)(h0 / group) * hd;
-        const float *vc = c->v_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)(h0 / group) * hd;
+        size_t off = (size_t)j->layer * c->n_ctx * kvd + (size_t)(h0 / group) * hd;
+        const void *kc = kv_at(c->k_cache, off, c->kv16), *vc = kv_at(c->v_cache, off, c->kv16);
         for (int p0 = 0; p0 < len[nq - 1]; p0 += ATTN_CH) {
-            attn_partial(q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
+            attn_partial(c, q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
             for (int k = 0; k < nq; k++)
                 if (len[k] > p0)
                     attn_merge(&sm[2 * k], &sm[2 * k + 1], st + (size_t)k * hd, pms[2 * k], pms[2 * k + 1],
@@ -790,10 +857,10 @@ static void attn_split_worker(void *arg, int ith, int nth) {
         const float *q[ATTN_TB * 64];
         int len[ATTN_TB * 64];
         int nq = attn_queries(j, 0, j->n, h0, group, q, len);
-        const float *kc = c->k_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)kvh * hd;
-        const float *vc = c->v_cache + (size_t)j->layer * c->n_ctx * kvd + (size_t)kvh * hd;
+        size_t off = (size_t)j->layer * c->n_ctx * kvd + (size_t)kvh * hd;
+        const void *kc = kv_at(c->k_cache, off, c->kv16), *vc = kv_at(c->v_cache, off, c->kv16);
         int p0 = ch * ATTN_CH;
-        attn_partial(q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
+        attn_partial(c, q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa);
         for (int k = 0; k < nq; k++) {
             if (len[k] <= p0) continue;
             int gq = (k / group) * m->n_head + h0 + k % group;
@@ -860,8 +927,10 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
             rope(c, c->k + (size_t)t * kvd, m->n_head_kv, c->pos + t);
         }
         size_t base = ((size_t)l * c->n_ctx + c->pos) * kvd;
-        memcpy(c->k_cache + base, c->k, sizeof(float) * (size_t)n * kvd);
-        memcpy(c->v_cache + base, c->v, sizeof(float) * (size_t)n * kvd);
+        /* Attention reads this batch's K/V back from the cache (never c->k / c->v), so batched and
+         * token-by-token evaluation see the same rounded values. kvd is a multiple of 16. */
+        kv_store(c->k_cache, base, c->k, (size_t)n * kvd, c->kv16);
+        kv_store(c->v_cache, base, c->v, (size_t)n * kvd, c->kv16);
 
         if (n <= ATTN_TB) {
             attn_job_t job = {c, l, n, c->pos, m->n_head / m->n_head_kv, 0};
