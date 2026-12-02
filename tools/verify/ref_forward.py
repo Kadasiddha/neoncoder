@@ -1,5 +1,6 @@
-"""Independent float64 forward pass (qwen2 / llama) using gguf-py's weight decoding.
-Usage: ref_forward.py model.gguf ids.txt out.npy"""
+"""Independent float64 forward pass (qwen2 / llama / glm4) using gguf-py's weight decoding.
+Usage: ref_forward.py model.gguf ids.txt out.npy [last_k]
+With last_k, only the logits of the last last_k positions are written (long prompts)."""
 import sys
 import numpy as np
 from gguf import GGUFReader
@@ -96,6 +97,8 @@ for l in range(L):
     if p + "post_ffw_norm.weight" in T:
         o = rms(o, W(p + "post_ffw_norm.weight"))
     x = x + o
+if len(sys.argv) > 4:
+    x = x[-int(sys.argv[4]):]
 x = rms(x, W("output_norm.weight"))
 out_name = "output.weight" if "output.weight" in T else "token_embd.weight"
 vocab = int(T[out_name].shape[1])

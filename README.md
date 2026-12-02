@@ -404,6 +404,24 @@ both models loaded once. Greedy decoding only
 (`--temp 0`, the default); the output is exactly what the target alone would
 produce, and the last line reports how many drafted tokens were accepted.
 
+### Ask questions about a repository (offline)
+
+`tools/ask_repo.sh` packs a repository's text files into one prompt and asks
+neoncoder about it; nothing leaves the machine:
+
+```sh
+tools/ask_repo.sh -m models/qwen2.5-coder-7b-q4_0/model.gguf -d ~/code/myproject \
+  -i 'src/*' -i '*.md' -c 16384 "Where is the config file parsed, and what happens on a bad value?"
+```
+
+It uses `git ls-files` (or `find` outside git), skips binary, lock and
+generated files and files over 64 KB, and adds files smallest first until
+the context (`-c`, default 16384 tokens) is full, saying how many it left
+out. `-i` keeps only matching paths (repeatable); `--dry-run` prints the
+prompt instead of running it; `--draft` enables speculative decoding.
+Memory grows with the context: the 7B needs about 4.2 GB for weights plus
+~0.11 MB per token of context (~1.9 GB at 16K tokens).
+
 ### Local API server
 
 ```sh

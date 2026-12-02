@@ -32,12 +32,14 @@ static void report(const char *name, const double *tps, int reps, int threads, i
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s model.gguf [threads=4] [reps=3] [n_prompt=512] [n_gen=128] [precise=0]\n", argv[0]);
+        fprintf(stderr, "usage: %s model.gguf [threads=4] [reps=3] [n_prompt=512] [n_gen=128] [precise=0] [depth=0]\n", argv[0]);
         return 2;
     }
     int threads = argc > 2 ? atoi(argv[2]) : 4, reps = argc > 3 ? atoi(argv[3]) : 3;
     int n_prompt = argc > 4 ? atoi(argv[4]) : 512, n_gen = argc > 5 ? atoi(argv[5]) : 128;
     int precise = argc > 6 ? atoi(argv[6]) : 0;
+    /* Like llama-bench -d: both tests run after `depth` tokens already in the context. */
+    int depth = argc > 7 ? atoi(argv[7]) : 0;
     if (reps < 1 || n_prompt < 1 || n_gen < 1) return 2;
 
     char err[512];
@@ -46,7 +48,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
     }
-    nc_ctx_t *c = nc_ctx_create(m, n_prompt > n_gen ? n_prompt : n_gen, threads, precise, err, sizeof(err));
+    nc_ctx_t *c = nc_ctx_create(m, depth + (n_prompt > n_gen ? n_prompt : n_gen), threads, precise, err, sizeof(err));
     if (!c) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
@@ -55,19 +57,23 @@ int main(int argc, char **argv) {
     srand(1);
     for (int i = 0; i < n_prompt; i++) ids[i] = rand() % m->n_vocab;
     double *tps = malloc(sizeof(double) * (size_t)reps);
+    int32_t *ctx_ids = malloc(sizeof(int32_t) * (size_t)(depth > 0 ? depth : 1));
+    for (int i = 0; i < depth; i++) ctx_ids[i] = rand() % m->n_vocab;
+    if (depth > 0 && nc_eval(c, ctx_ids, depth, 0)) return 1;
 
     for (int r = -1; r < reps; r++) {
-        nc_reset(c);
+        nc_truncate(c, depth);
         double t0 = now_sec();
         if (nc_eval(c, ids, n_prompt, 0)) return 1;
         if (r >= 0) tps[r] = n_prompt / (now_sec() - t0);
     }
     char name[32];
-    snprintf(name, sizeof(name), "pp%d", n_prompt);
+    if (depth) snprintf(name, sizeof(name), "pp%d @ d%d", n_prompt, depth);
+    else snprintf(name, sizeof(name), "pp%d", n_prompt);
     report(name, tps, reps, threads, precise);
 
     for (int r = -1; r < reps; r++) {
-        nc_reset(c);
+        nc_truncate(c, depth);
         int32_t tok = ids[0];
         double t0 = now_sec();
         for (int i = 0; i < n_gen; i++) {
@@ -76,10 +82,12 @@ int main(int argc, char **argv) {
         }
         if (r >= 0) tps[r] = n_gen / (now_sec() - t0);
     }
-    snprintf(name, sizeof(name), "tg%d", n_gen);
+    if (depth) snprintf(name, sizeof(name), "tg%d @ d%d", n_gen, depth);
+    else snprintf(name, sizeof(name), "tg%d", n_gen);
     report(name, tps, reps, threads, precise);
 
     free(tps);
+    free(ctx_ids);
     free(ids);
     nc_ctx_free(c);
     nc_model_free(m);

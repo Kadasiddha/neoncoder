@@ -12,9 +12,17 @@ int main(int argc, char **argv) {
   nc_model_t *m = nc_model_load(argv[1], err, sizeof err);
   if (!m) { fprintf(stderr, "load: %s\n", err); return 1; }
   double t1 = now();
-  int32_t ids[4096]; int n = 0;
-  FILE *f = fopen(argv[2], "r"); while (n < 4096 && fscanf(f, "%d", &ids[n]) == 1) n++; fclose(f);
-  nc_ctx_t *c = nc_ctx_create(m, 2048, atoi(argv[5]), atoi(argv[4]), err, sizeof err);
+  /* Any number of ids; the context is sized to fit them. */
+  int cap = 1024, n = 0, v;
+  int32_t *ids = malloc(sizeof(int32_t) * (size_t)cap);
+  FILE *f = fopen(argv[2], "r");
+  if (!f || !ids) { fprintf(stderr, "cannot read %s\n", argv[2]); return 1; }
+  while (fscanf(f, "%d", &v) == 1) {
+    if (n == cap) { cap *= 2; ids = realloc(ids, sizeof(int32_t) * (size_t)cap); if (!ids) return 1; }
+    ids[n++] = v;
+  }
+  fclose(f);
+  nc_ctx_t *c = nc_ctx_create(m, n > 2048 ? n : 2048, atoi(argv[5]), atoi(argv[4]), err, sizeof err);
   if (!c) { fprintf(stderr, "ctx: %s\n", err); return 1; }
   int split = argc > 6 ? atoi(argv[6]) : 0;
   float *all = malloc(sizeof(float) * (size_t)n * m->n_vocab);
@@ -33,6 +41,6 @@ int main(int argc, char **argv) {
   f = fopen(argv[3], "wb"); fwrite(all, sizeof(float), (size_t)n * m->n_vocab, f); fclose(f);
   fprintf(stderr, "load %.2fs, eval %d tokens %.3fs (%s, %s)\n", t1 - t0, n, t3 - t2,
           atoi(argv[4]) ? "precise" : "int8", split ? "one at a time" : "batched");
-  nc_ctx_free(c); nc_model_free(m); free(all);
+  nc_ctx_free(c); nc_model_free(m); free(all); free(ids);
   return 0;
 }

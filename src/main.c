@@ -41,7 +41,7 @@ static void usage(const char *argv0) {
             "usage: %s -m model.gguf -p prompt [options]\n"
             "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise]\n"
             "       %s --version\n"
-            "  -m PATH      GGUF model (qwen2 architecture)\n"
+            "  -m PATH      GGUF model (qwen2, llama or glm4 architecture)\n"
             "  -p TEXT      prompt (use -f to read it from a file)\n"
             "  -f PATH      read the prompt from a file\n"
             "  -n N         max tokens to generate (default 256)\n"
