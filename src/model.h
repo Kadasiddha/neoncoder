@@ -43,7 +43,8 @@ typedef struct nc_ctx nc_ctx_t;
 
 /*
  * Inference state: KV cache for n_ctx positions, scratch buffers, worker pool.
- * precise = 1 keeps activations in fp32 for every matmul (slower, no int8 rounding).
+ * precise = 1 keeps activations in fp32 for every matmul (slower, no int8 rounding)
+ * and an fp32 KV cache; int8 contexts store the KV cache as fp16 (half the memory).
  * The first int8 context repacks the model's Q4_0/Q8_0 matrices in place (in
  * private copies of the file pages), after which precise contexts on the same
  * model are refused; contexts must not be created concurrently on one model.

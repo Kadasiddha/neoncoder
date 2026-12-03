@@ -390,6 +390,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     for (int precise = 0; precise <= 1; precise++) {
         base[precise] = run(precise ? mp : m, ids, N, 4, precise, 0);
         double e = rel_rms(base[precise], ref, (size_t)N * V);
+        /* The precise limit also catches an fp16 KV cache leaking into precise contexts. */
         double limit = precise ? 1e-5 : 5e-2;
         EXPECT(e < limit, "%s vs double reference: rel RMS %.2e (limit %.0e)", precise ? "precise" : "int8", e, limit);
         printf("%-7s vs double reference: rel RMS %.2e\n", precise ? "precise" : "int8", e);
@@ -430,6 +431,10 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     nc_reset(c);
     EXPECT(nc_pos(c) == 0 && nc_eval(c, ids, 10, 0) == 0 && !memcmp(first, nc_logits(c), sizeof(first)),
            "reset then re-evaluating gives identical logits");
+    /* Truncating then re-evaluating overwrites the (fp16) cache entries after the cut. */
+    nc_truncate(c, 6);
+    EXPECT(nc_pos(c) == 6 && nc_eval(c, ids + 6, 4, 0) == 0 && !memcmp(first, nc_logits(c), sizeof(first)),
+           "truncate then re-evaluating gives identical logits");
     nc_ctx_free(c);
 
     char perr[256] = "";
