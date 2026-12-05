@@ -363,9 +363,14 @@ static void check_speed(const tok_t *t) {
             s[0] = 'e';
             for (size_t i = 1; i + ul <= total; i += ul) memcpy(s + i, units[u], ul);
             size_t len = total - (total - 1) % ul;
-            double t1 = now_sec();
-            c = tok_encode(t, s, len, 1, NULL, 0);
-            d[k] = now_sec() - t1;
+            /* Fastest of 3: a scheduling hiccup only ever adds time, and can't hide quadratic work. */
+            d[k] = 1e30;
+            for (int rep = 0; rep < 3; rep++) {
+                double t1 = now_sec();
+                c = tok_encode(t, s, len, 1, NULL, 0);
+                double dt = now_sec() - t1;
+                if (dt < d[k]) d[k] = dt;
+            }
             EXPECT(c != SIZE_MAX, "adversarial input '%s' failed to encode", names[u]);
             free(s);
         }
