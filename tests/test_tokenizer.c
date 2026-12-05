@@ -344,22 +344,34 @@ static void check_speed(const tok_t *t) {
     free(src);
     free(big);
 
-    /* Adversarial 1 MB inputs: single huge pre-tokens and long combining-mark runs must stay fast. */
+    /*
+     * Adversarial inputs (single huge pre-tokens, long combining-mark runs) must
+     * encode in linear time. Each is timed at 256 KB and at 1 MB: linear work
+     * grows ~4x, quadratic ~16x. Comparing the two, not an absolute limit, keeps
+     * the check meaningful on a slow or loaded machine and under sanitizers.
+     */
     static const char *units[] = {"!", "a", " ", "\n", "\xcc\x81\xcc\x96", "\xe4\xbd\xa0", "\xff", "'s"};
     static const char *names[] = {"'!' x 1M", "'a' x 1M", "spaces", "newlines", "alternating marks", "CJK",
                                   "invalid bytes", "contractions"};
     for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
-        size_t ul = strlen(units[u]), total = 1u << 20;
-        char *s = malloc(total + 1);
-        s[0] = 'e';
-        for (size_t i = 1; i + ul <= total; i += ul) memcpy(s + i, units[u], ul);
-        size_t len = total - (total - 1) % ul;
-        double t1 = now_sec();
-        size_t c = tok_encode(t, s, len, 1, NULL, 0);
-        double d = now_sec() - t1;
-        printf("  %-18s %8zu tokens in %.3f s\n", names[u], c, d);
-        EXPECT(c != SIZE_MAX && d < 2.0, "adversarial input '%s' took %.2f s", names[u], d);
-        free(s);
+        size_t ul = strlen(units[u]);
+        double d[2];
+        size_t c = 0;
+        for (int k = 0; k < 2; k++) {
+            size_t total = k ? 1u << 20 : 1u << 18;
+            char *s = malloc(total + 1);
+            s[0] = 'e';
+            for (size_t i = 1; i + ul <= total; i += ul) memcpy(s + i, units[u], ul);
+            size_t len = total - (total - 1) % ul;
+            double t1 = now_sec();
+            c = tok_encode(t, s, len, 1, NULL, 0);
+            d[k] = now_sec() - t1;
+            EXPECT(c != SIZE_MAX, "adversarial input '%s' failed to encode", names[u]);
+            free(s);
+        }
+        printf("  %-18s %8zu tokens in %.3f s (256 KB: %.3f s)\n", names[u], c, d[1], d[0]);
+        EXPECT(d[1] < 8.0 * d[0] + 0.05, "adversarial input '%s' scales worse than linear: %.3f s at 256 KB, %.3f s at 1 MB",
+               names[u], d[0], d[1]);
     }
 }
 

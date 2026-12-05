@@ -230,6 +230,12 @@ prose prompt 13.2 vs 14.9.
 - **Startup and memory:** neoncoder memory-maps the file and repacks the
   int8 matrices in place at start-up, so it holds one copy of the weights:
   peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B). Load time includes repacking: 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
+- **Long prompts stay accurate:** on a 2,686-token code prompt (last 64
+  positions vs exact float64 math), neoncoder's default mode has KL 4.6e-04
+  and llama.cpp's 3.0e-04, both picking the exact-math token 100% of the
+  time; `--precise` is at KL 1e-10. The attention cache is stored in fp16
+  (as llama.cpp does by default), halving its memory; `--precise` keeps it
+  in fp32.
 - **Accuracy is on par, and `--precise` is far closer:** the default int8
   mode is as close to exact math as llama.cpp's default (lower KL divergence
   on Qwen 0.5B and 7B, DeepSeek-Coder and GLM-4, slightly higher on Qwen
@@ -420,7 +426,8 @@ the context (`-c`, default 16384 tokens) is full, saying how many it left
 out. `-i` keeps only matching paths (repeatable); `--dry-run` prints the
 prompt instead of running it; `--draft` enables speculative decoding.
 Memory grows with the context: the 7B needs about 4.2 GB for weights plus
-~0.11 MB per token of context (~1.9 GB at 16K tokens).
+~0.06 MB per token of context (~0.9 GB at 16K tokens; the cache is fp16,
+or fp32 with `--precise`).
 
 ### Local API server
 
