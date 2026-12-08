@@ -21,7 +21,7 @@
 /* Query tokens per attention work item during prompt processing; GQA groups up to 64 heads. */
 #define ATTN_TB 8
 /* Batches of at most this many tokens (decode, speculative checks) split attention by chunk instead. */
-#define ATTN_SPLIT 4
+#define ATTN_SPLIT 8
 _Static_assert(ATTN_SPLIT <= ATTN_TB, "attention scratch is sized by ATTN_TB");
 /* Attention is computed in fixed chunks of positions whose partial results are merged in order. */
 #define ATTN_CH 64
