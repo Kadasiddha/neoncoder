@@ -1,6 +1,6 @@
 #!/bin/sh
 # Verifies neoncoder against independent references on a GGUF model.
-# Usage: tools/verify/run.sh model.gguf   (needs: python3 with `pip install gguf numpy`)
+# Usage: tools/verify/run.sh model.gguf   (needs: python3 with `pip install gguf numpy jinja2`)
 set -eu
 MODEL=$1
 PY=${PYTHON:-python3}
@@ -15,6 +15,10 @@ $CC $FLAGS -o "$OUT/dump" tools/verify/dump_gguf.c $SRCS -lpthread -lm
 mkdir -p "$OUT/gguf"
 "$OUT/dump" "$MODEL" "$OUT/gguf"
 $PY -I tools/verify/compare_gguf.py "$MODEL" "$OUT/gguf" | grep -vE "^  blk"
+
+echo "== chat format vs the model's own template (Jinja)"
+$CC $FLAGS -o "$OUT/chat" tools/verify/chat_dump.c src/chat.c src/json.c src/gguf.c src/tokenizer.c -lm
+$PY -I tools/verify/chat_check.py "$MODEL" "$OUT/chat" "$OUT"
 
 echo "== forward pass vs float64 reference"
 $CC $FLAGS -o "$OUT/fwd" tools/verify/fwd_dump.c $SRCS -lpthread -lm

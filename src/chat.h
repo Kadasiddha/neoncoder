@@ -8,8 +8,12 @@
 #include "json.h"
 #include "tokenizer.h"
 
-/* Prompt formats, matching each model's Hugging Face chat template. */
-typedef enum { CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4 } chat_format_t;
+/*
+ * Prompt formats, matching each model's Hugging Face chat template.
+ * CHAT_CHATML is Qwen2.5's ChatML (adds its default system message);
+ * CHAT_QWEN3 is Qwen3's ChatML (no default system message, <think> handling).
+ */
+typedef enum { CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4, CHAT_QWEN3 } chat_format_t;
 
 typedef struct {
     const char *role; /* "system", "user" or "assistant" */
@@ -17,12 +21,18 @@ typedef struct {
     size_t len;
 } chat_msg_t;
 
-/* Picks the format from the model's tokenizer (qwen2 -> ChatML, deepseek-coder -> DeepSeek, glm4 -> GLM-4). */
+/*
+ * Picks the format from the model's tokenizer (deepseek-coder -> DeepSeek, glm4 -> GLM-4,
+ * otherwise ChatML). Qwen2.5 and Qwen3 share the qwen2 tokenizer, so ChatML is
+ * split by the GGUF chat template: Qwen2.5's names its default system message,
+ * Qwen3's does not. Without a template, Qwen2.5's ChatML is used.
+ */
 chat_format_t chat_format(const gguf_t *g);
 
 /*
  * Appends the rendered conversation plus the assistant generation prompt to
- * out. Each format's default system message is used when none is given.
+ * out. Each format's default system message, if it has one, is used when none
+ * is given. Qwen3 gets the template's default generation prompt (thinking on).
  * Special tokens appear as text; encode the result with parse_special.
  */
 void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out);

@@ -1,4 +1,4 @@
-"""Independent float64 forward pass (qwen2 / llama / glm4) using gguf-py's weight decoding.
+"""Independent float64 forward pass (qwen2 / qwen3 / llama / glm4) using gguf-py's weight decoding.
 Usage: ref_forward.py model.gguf ids.txt out.npy [last_k]
 With last_k, only the logits of the last last_k positions are written (long prompts)."""
 import sys
@@ -19,21 +19,24 @@ def text(k):
     return bytes(f.parts[f.data[0]]).decode()
 
 A = text("general.architecture")
-assert A in ("qwen2", "llama", "glm4"), A
+assert A in ("qwen2", "qwen3", "llama", "glm4"), A
 L, d = meta(f"{A}.block_count"), meta(f"{A}.embedding_length")
 H = meta(f"{A}.attention.head_count")
 Hkv = meta(f"{A}.attention.head_count_kv") if f"{A}.attention.head_count_kv" in r.fields else H
 eps = meta(f"{A}.attention.layer_norm_rms_epsilon")
 base = meta(f"{A}.rope.freq_base") if f"{A}.rope.freq_base" in r.fields else 10000.0
-hd = d // H
+# Qwen3 states the head size; its n_head * head_dim need not equal d_model.
+hd = meta(f"{A}.attention.key_length") if f"{A}.attention.key_length" in r.fields else d // H
+hd_v = meta(f"{A}.attention.value_length") if f"{A}.attention.value_length" in r.fields else hd
+assert hd_v == hd, "value_length != key_length is not supported"
 rdims = meta(f"{A}.rope.dimension_count") if f"{A}.rope.dimension_count" in r.fields else hd
 scale = 1.0
 if f"{A}.rope.scaling.factor" in r.fields and text(f"{A}.rope.scaling.type") == "linear":
     scale = 1.0 / meta(f"{A}.rope.scaling.factor")
 elif f"{A}.rope.scale_linear" in r.fields:
     scale = 1.0 / meta(f"{A}.rope.scale_linear")
-neox = A == "qwen2"
-print(f"{A}: layers {L}, d_model {d}, rope {'neox' if neox else 'pairs'} over {rdims}/{hd} dims, pos scale {scale:g}", flush=True)
+neox = A in ("qwen2", "qwen3")
+print(f"{A}: layers {L}, d_model {d}, heads {H}/{Hkv} x {hd}, rope {'neox' if neox else 'pairs'} over {rdims}/{hd} dims, pos scale {scale:g}", flush=True)
 
 def W(name):
     t = T[name]
@@ -75,8 +78,11 @@ for l in range(L):
     q = h @ W(p + "attn_q.weight").T + bias(p + "attn_q.bias")
     k = h @ W(p + "attn_k.weight").T + bias(p + "attn_k.bias")
     v = h @ W(p + "attn_v.weight").T + bias(p + "attn_v.bias")
+    if p + "attn_q_norm.weight" in T:  # Qwen3: RMSNorm over each head's query / key before RoPE
+        q = rms(q.reshape(n, H, hd), W(p + "attn_q_norm.weight")).reshape(n, H * hd)
+        k = rms(k.reshape(n, Hkv, hd), W(p + "attn_k_norm.weight")).reshape(n, Hkv * hd)
     q, k = rope(q, H), rope(k, Hkv)
-    out = np.zeros((n, d))
+    out = np.zeros((n, H * hd))
     for hh in range(H):
         kv = hh // (H // Hkv)
         qh, kh, vh = q[:, hh*hd:(hh+1)*hd], k[:, kv*hd:(kv+1)*hd], v[:, kv*hd:(kv+1)*hd]
