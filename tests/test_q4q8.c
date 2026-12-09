@@ -10,6 +10,8 @@
 #include "../src/kernels/q6k.h"
 #include "../src/kernels/q41.h"
 #include "../src/kernels/q4x4.h"
+#include "../src/kernels/qk.h"
+#include "kquant_golden.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -433,6 +435,155 @@ static void check_q41(int rows, int cols, int n, acts_t mode) {
     free(w); free(x); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn); free(yfp);
 }
 
+/* Scalar Q4_K / Q5_K dequantizers vs fp32 values gguf-py produced (tests/kquant_golden.h), bit for bit. */
+static void check_qk_golden(void) {
+    float out[QK_WEIGHTS];
+    int bad4 = 0, bad5 = 0;
+    for (int b = 0; b < Q4_K_GOLDEN_BLOCKS; b++) {
+        q4k_block_t blk;
+        memcpy(&blk, q4_k_golden_raw + b * sizeof(q4k_block_t), sizeof(blk));
+        q4k_dequant_row(&blk, QK_WEIGHTS, out);
+        for (int i = 0; i < QK_WEIGHTS; i++) {
+            uint32_t bits;
+            memcpy(&bits, &out[i], 4);
+            bad4 += bits != q4_k_golden_bits[b * QK_WEIGHTS + i];
+        }
+    }
+    for (int b = 0; b < Q5_K_GOLDEN_BLOCKS; b++) {
+        q5k_block_t blk;
+        memcpy(&blk, q5_k_golden_raw + b * sizeof(q5k_block_t), sizeof(blk));
+        q5k_dequant_row(&blk, QK_WEIGHTS, out);
+        for (int i = 0; i < QK_WEIGHTS; i++) {
+            uint32_t bits;
+            memcpy(&bits, &out[i], 4);
+            bad5 += bits != q5_k_golden_bits[b * QK_WEIGHTS + i];
+        }
+    }
+    EXPECT(bad4 == 0, "Q4_K dequant: %d of %d values differ from gguf-py", bad4, Q4_K_GOLDEN_BLOCKS * QK_WEIGHTS);
+    EXPECT(bad5 == 0, "Q5_K dequant: %d of %d values differ from gguf-py", bad5, Q5_K_GOLDEN_BLOCKS * QK_WEIGHTS);
+}
+
+/* Random Q4_K (five = 0) or Q5_K (five = 1) weights; dmin mostly positive, as in real files. */
+static unsigned char *qk_random(int five, size_t nblk) {
+    size_t bytes = five ? sizeof(q5k_block_t) : sizeof(q4k_block_t);
+    unsigned char *w = malloc(bytes * nblk);
+    for (size_t b = 0; b < nblk; b++) {
+        unsigned char *p = w + b * bytes;
+        for (size_t i = 4; i < bytes; i++) p[i] = (uint8_t)rand();
+        __fp16 d = (__fp16)(1e-4f + (float)(rand() % 100) / 1e5f);
+        __fp16 dmin = (__fp16)((float)(rand() % 120 - 20) / 1e5f);
+        memcpy(p, &d, 2);
+        memcpy(p + 2, &dmin, 2);
+    }
+    return w;
+}
+
+static void qk_mm8(int five, const void *w, int rows, int cols, const q8_block_t *xq, int n, float *y, q4_pool_t *p) {
+    if (five) q5k8_matmul_neon(w, rows, cols, xq, n, y, p);
+    else q4k8_matmul_neon(w, rows, cols, xq, n, y, p);
+}
+
+static void qk_mmf(int five, const void *w, int rows, int cols, const float *x, int n, float *y, q4_pool_t *p) {
+    if (five) q5kf_matmul_neon(w, rows, cols, x, n, y, p);
+    else q4kf_matmul_neon(w, rows, cols, x, n, y, p);
+}
+
+/*
+ * Q4_K / Q5_K: scalar and NEON, fp32 and int8 activations, vs an exact double
+ * reference built directly from the block fields (independent of the C
+ * unpacking code); NEON results on 1-4 thread pools must be bitwise equal to
+ * the unpooled run, and a batch bitwise equal to its tokens run one at a time.
+ */
+static void check_qk(int five, int rows, int cols, int n, acts_t mode, q4_pool_t *const pools[4]) {
+    const char *name = five ? "Q5_K" : "Q4_K";
+    int nb = cols / QK_WEIGHTS, n32 = cols / 32, qmax = five ? 31 : 15;
+    size_t ny = (size_t)n * rows, bytes = five ? sizeof(q5k_block_t) : sizeof(q4k_block_t);
+    unsigned char *w = qk_random(five, (size_t)rows * nb);
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * n32);
+    float *y8s = malloc(sizeof(float) * ny), *y8n = malloc(sizeof(float) * ny), *y8p = malloc(sizeof(float) * ny);
+    float *yfs = malloc(sizeof(float) * ny), *yfn = malloc(sizeof(float) * ny), *yfp = malloc(sizeof(float) * ny);
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    if (five) {
+        q5k8_matmul_scalar((const q5k_block_t *)w, rows, cols, xq, n, y8s);
+        q5kf_matmul_scalar((const q5k_block_t *)w, rows, cols, x, n, yfs);
+    } else {
+        q4k8_matmul_scalar((const q4k_block_t *)w, rows, cols, xq, n, y8s);
+        q4kf_matmul_scalar((const q4k_block_t *)w, rows, cols, x, n, yfs);
+    }
+    qk_mm8(five, w, rows, cols, xq, n, y8n, NULL);
+    qk_mmf(five, w, rows, cols, x, n, yfn, NULL);
+
+    int pooled_same = 1;
+    for (int k = 0; k < 4; k++) {
+        qk_mm8(five, w, rows, cols, xq, n, y8p, pools[k]);
+        qk_mmf(five, w, rows, cols, x, n, yfp, pools[k]);
+        pooled_same &= !memcmp(y8n, y8p, sizeof(float) * ny) && !memcmp(yfn, yfp, sizeof(float) * ny);
+    }
+    for (int t = 0; t < n; t++) qk_mm8(five, w, rows, cols, xq + (size_t)t * n32, 1, y8p + (size_t)t * rows, pools[1]);
+    int single_same = !memcmp(y8n, y8p, sizeof(float) * ny);
+
+    int out8 = 0, outf = 0;
+    double se8 = 0, sef = 0, ss = 0;
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            double exact = 0, abs_wx = 0, quant = 0, abs_x = 0, abs_x8 = 0;
+            for (int b = 0; b < nb; b++) {
+                /* Layout from the format description: d, dmin, scales[12], (qh[32],) qs[128]. */
+                const unsigned char *blk = w + ((size_t)r * nb + b) * bytes;
+                const unsigned char *s = blk + 4, *qh = blk + 16, *qs = blk + (five ? 48 : 16);
+                __fp16 dh, mh;
+                memcpy(&dh, blk, 2);
+                memcpy(&mh, blk + 2, 2);
+                double d = (double)dh, dmin = (double)mh;
+                for (int j = 0; j < 8; j++) {
+                    int sc = j < 4 ? s[j] & 63 : (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4);
+                    int m = j < 4 ? s[j + 4] & 63 : (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+                    const q8_block_t *a = &xq[(size_t)t * n32 + b * 8 + j];
+                    double abs_w = 0, mag = qmax * fabs(d) * sc + fabs(dmin) * m;
+                    for (int i = 0; i < 32; i++) {
+                        int widx = 32 * j + i, g = widx / 64, hi = widx % 64 >= 32;
+                        int q = hi ? qs[32 * g + i] >> 4 : qs[32 * g + i] & 15;
+                        if (five) q |= ((qh[i] >> (2 * g + hi)) & 1) << 4;
+                        double wv = d * sc * q - dmin * m;
+                        double xv = x[(size_t)t * cols + b * QK_WEIGHTS + widx];
+                        exact += wv * xv;
+                        abs_wx += fabs(wv * xv);
+                        abs_w += fabs(wv);
+                        abs_x += fabs(xv) * mag;
+                        abs_x8 += (fabs(xv) + 0.5 * a->scale) * mag;
+                    }
+                    quant += 0.5 * a->scale * abs_w;
+                }
+            }
+            /* As for Q4_1: the scale and min terms are each rounded at the size of abs_x, not abs_wx. */
+            double fb = 2.0 * cols * FLT_EPSILON * (abs_wx + abs_x) + 1e-30;
+            double b8 = quant * (1 + 1e-5) + 2.0 * cols * FLT_EPSILON * (abs_wx + abs_x8 + quant) + 1e-30;
+            size_t i = (size_t)t * rows + r;
+            out8 += fabs(y8s[i] - exact) > b8 || fabs(y8n[i] - exact) > b8;
+            outf += fabs(yfs[i] - exact) > fb || fabs(yfn[i] - exact) > fb;
+            se8 += (y8n[i] - exact) * (y8n[i] - exact);
+            sef += (yfn[i] - exact) * (yfn[i] - exact);
+            ss += exact * exact;
+        }
+    EXPECT(out8 == 0, "%s int8 %dx%d n=%d %s: %d outputs outside budget", name, rows, cols, n, acts_name[mode], out8);
+    EXPECT(outf == 0, "%s fp32 %dx%d n=%d %s: %d outputs outside fp32 bound", name, rows, cols, n, acts_name[mode], outf);
+    EXPECT(pooled_same, "%s %dx%d n=%d: 1-4 thread pools not bitwise equal to unpooled", name, rows, cols, n);
+    EXPECT(single_same, "%s int8 %dx%d n=%d: batch not bitwise equal to token-by-token", name, rows, cols, n);
+    double rel8 = sqrt(se8 / ss), relf = sqrt(sef / ss);
+    printf("%5dx%-5d n=%d %-8s  %s weights, rel RMS error vs exact: fp32 path %.2e  int8 path %.2e\n", rows, cols,
+           n, acts_name[mode], name, relf, rel8);
+    /* Regression guard from measurement (int8: up to ~0.6% uniform/tiny, ~2% outliers at >= 64 outputs). */
+    double limit = mode == ACTS_OUTLIERS ? 3e-2 : 1e-2;
+    if (ny >= 64) {
+        EXPECT(rel8 < limit, "%s: int8 path RMS error %.2e above %.1e", name, rel8, limit);
+        EXPECT(relf < 1e-5, "%s: fp32 path RMS error %.2e above 1e-5", name, relf);
+    }
+    free(w); free(x); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn); free(yfp);
+}
+
 /* Repacked Q4_0 (4-row groups): exact-reference budget, and bitwise equal batched vs one token at a time. */
 static void check_q4x4(int rows, int cols, int n, acts_t mode) {
     int nb = cols / 32;
@@ -545,6 +696,22 @@ int main(void) {
     check_q8x4(8, 96, 9);
     check_q8x4(36, 160, 8);
     check_q8x4(512, 2048, 17);
+
+    check_qk_golden();
+    q4_pool_t *qkpools[4];
+    for (int k = 0; k < 4; k++) qkpools[k] = q4_pool_create(k + 1);
+    const int qkshapes[][2] = {{1, 256}, {7, 512}, {33, 1024}, {65, 3584}, {17, 18944}};
+    const int qkns[] = {1, 3, 8};
+    for (int five = 0; five <= 1; five++)
+        for (size_t s = 0; s < sizeof(qkshapes) / sizeof(qkshapes[0]); s++)
+            for (size_t k = 0; k < sizeof(qkns) / sizeof(qkns[0]); k++)
+                for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+                    check_qk(five, qkshapes[s][0], qkshapes[s][1], qkns[k], (acts_t)m, qkpools);
+    /* The remaining token counts around the 4-token tile width. */
+    for (int five = 0; five <= 1; five++)
+        for (int n = 2; n <= 13; n++)
+            if (n != 3 && n != 8) check_qk(five, 19, 768, n, ACTS_OUTLIERS, qkpools);
+    for (int k = 0; k < 4; k++) q4_pool_destroy(qkpools[k]);
 
     q4_pool_destroy(pool8);
     printf("%d checks, %d failed\n", checks, failures);
