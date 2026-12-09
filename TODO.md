@@ -15,10 +15,6 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 - [ ] **Re-measure long-context prompt processing vs llama.cpp** after the
       attention speed-up (done 2026-12-09, see Done): it was 6-22% slower at
       depth 4096 before; the 0.5B is now ~10-15% faster than our old code.
-- [ ] **Hugging Face model card upload** (card only, no weights) to
-      `Kadasiddha/neoncoder` from `docs/huggingface_card.md`. Needs the owner
-      to run `hf auth login` locally first (never paste the token in chat).
-
 ### Later / ideas
 - [ ] Thread synchronisation overhead: workers wait ~13% of generation time
       between dispatches (0.5B profile). Fewer dispatches per layer.
@@ -94,5 +90,9 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 
 ### Publishing
 - GitHub: https://github.com/Kadasiddha/neoncoder (public, MIT).
+- Hugging Face: https://huggingface.co/Kadasiddha/neoncoder (model card
+  only, no weights; uploaded 2026-12-09 from docs/huggingface_card.md with
+  `hf upload Kadasiddha/neoncoder docs/huggingface_card.md README.md`).
+  Re-upload after changing the card.
 - README: benchmark tables, charts, advantages over llama.cpp, and when
   llama.cpp is the better choice.

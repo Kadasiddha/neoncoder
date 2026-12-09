@@ -1,12 +1,5 @@
 ---
 license: mit
-base_model:
-- Qwen/Qwen2.5-Coder-0.5B-Instruct
-- Qwen/Qwen2.5-Coder-1.5B-Instruct
-- Qwen/Qwen2.5-Coder-3B-Instruct
-- Qwen/Qwen2.5-Coder-7B-Instruct
-- deepseek-ai/deepseek-coder-1.3b-instruct
-- zai-org/GLM-4-9B-0414
 tags:
 - gguf
 - inference
@@ -25,10 +18,11 @@ macOS (Apple Silicon) and AArch64 Linux. This page shows how Qwen's official
 GLM-4-9B-0414) run on it, measured side by side with llama.cpp on the same
 machine.
 
-This repository contains no model weights. Download the GGUF files from
-Qwen's own repositories (Apache 2.0), for example
+This repository contains no model weights. Download the GGUF files from the
+models' own repositories, for example
 [Qwen/Qwen2.5-Coder-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF)
-(`qwen2.5-coder-7b-instruct-q4_0.gguf`).
+(`qwen2.5-coder-7b-instruct-q4_0.gguf`). Each model keeps its own license
+(check its model page); the MIT license here covers neoncoder's code only.
 
 ## Run it
 
@@ -46,7 +40,7 @@ Measured on a MacBook Air M1, 16 GB (details below):
   8.72 GB), because the weights are memory-mapped and repacked in place.
 - **Faster start-up:** 7B loads in 0.69 s vs 1.64 s.
 - **Exact mode:** `--precise` matches a float64 reference ~10,000x more
-  closely than either engine's default int8 path.
+  closely than either engine's default path.
 - **Faster on Q8_0:** DeepSeek-Coder-1.3B runs at 113% (prompt) and 102%
   (generation) of llama.cpp's speed.
 - **Speculative decoding:** with a 0.5B draft the 7B runs 1.7-1.8x faster on
@@ -101,8 +95,11 @@ on 5 prompts):
 - neoncoder memory-maps the file and repacks the int8 matrices in place at
   start-up (load time includes this), keeping one copy of the weights:
   peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B); load 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
-- Accuracy is on par with llama.cpp in the default int8 mode; `--precise`
-  keeps activations in fp32 and is ~10,000x closer to exact math.
+- Accuracy is on par with llama.cpp in the default int8 mode, also on long
+  prompts (2,686 tokens: KL 4.6e-04 vs llama.cpp's 3.0e-04, both 100% top-1
+  vs exact math); `--precise` keeps activations and the attention cache in
+  fp32 and is ~10,000x closer to exact math. The default mode stores the
+  attention cache in fp16, halving its memory at long context.
 
 Method, raw numbers (every run) and the scripts to reproduce them are in the
 [GitHub repository](https://github.com/Kadasiddha/neoncoder#neoncoder-vs-llamacpp).
