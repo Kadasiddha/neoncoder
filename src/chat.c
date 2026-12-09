@@ -9,16 +9,97 @@
     "politically sensitive questions, security and privacy issues, and other non-computer "       \
     "science questions, you will refuse to answer"
 
+/* Offset of the first (or last) occurrence of needle in p[0, n), or -1. */
+static long find(const char *p, size_t n, const char *needle, int last) {
+    size_t k = strlen(needle);
+    long at = -1;
+    for (size_t i = 0; k <= n && i <= n - k; i++)
+        if (!memcmp(p + i, needle, k)) {
+            at = (long)i;
+            if (!last) break;
+        }
+    return at;
+}
+
 chat_format_t chat_format(const gguf_t *g) {
-    gguf_str_t pre;
+    gguf_str_t pre, tmpl;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) return CHAT_DEEPSEEK;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "glm4")) return CHAT_GLM4;
+    /* Qwen2.5's template inserts its default system message; Qwen3's has none. */
+    if (gguf_get_str(g, "tokenizer.chat_template", &tmpl) && find(tmpl.ptr, tmpl.len, QWEN_SYSTEM, 0) < 0)
+        return CHAT_QWEN3;
     return CHAT_CHATML;
 }
 
 static int is_role(const chat_msg_t *m, const char *r) { return !strcmp(m->role, r); }
 
+static int has(const chat_msg_t *m, const char *needle) { return find(m->text, m->len, needle, 0) >= 0; }
+
+/* Python's str.lstrip('\n') / rstrip('\n') on the span [*p, *p + *n). */
+static void lstrip_nl(const char **p, size_t *n) {
+    while (*n && **p == '\n') (*p)++, (*n)--;
+}
+static void rstrip_nl(const char **p, size_t *n) {
+    while (*n && (*p)[*n - 1] == '\n') (*n)--;
+}
+
+/*
+ * Qwen3's template: no default system message. An assistant turn whose text
+ * holds "</think>" is split into reasoning and answer; turns before the last
+ * user query keep only the answer, later ones (and a final one) are written
+ * with a <think> block. The generation prompt is the template's default
+ * (enable_thinking unset: no empty think block, so the model may think).
+ */
+static void render_qwen3(const chat_msg_t *msgs, int n, sb_t *out) {
+    int last_query = n - 1;
+    for (int i = n - 1; i >= 0; i--)
+        if (is_role(&msgs[i], "user") && !(has(&msgs[i], "<tool_response>") && has(&msgs[i], "</tool_response>"))) {
+            last_query = i;
+            break;
+        }
+    for (int i = 0; i < n; i++) {
+        const chat_msg_t *m = &msgs[i];
+        if (!is_role(m, "assistant")) {
+            sb_printf(out, "<|im_start|>%s\n", m->role);
+            sb_put(out, m->text, m->len);
+            sb_puts(out, "<|im_end|>\n");
+            continue;
+        }
+        const char *content = m->text, *reason = "";
+        size_t content_len = m->len, reason_len = 0;
+        long close = find(m->text, m->len, "</think>", 0);
+        if (close >= 0) {
+            /* content: after the last "</think>"; reasoning: before the first, after the last "<think>" there. */
+            size_t end = (size_t)find(m->text, m->len, "</think>", 1) + 8;
+            content = m->text + end;
+            content_len = m->len - end;
+            lstrip_nl(&content, &content_len);
+            reason = m->text;
+            reason_len = (size_t)close;
+            rstrip_nl(&reason, &reason_len);
+            long open = find(reason, reason_len, "<think>", 1);
+            if (open >= 0) reason += open + 7, reason_len -= (size_t)open + 7;
+            lstrip_nl(&reason, &reason_len);
+        }
+        sb_puts(out, "<|im_start|>assistant\n");
+        if (i > last_query && (i == n - 1 || reason_len)) {
+            rstrip_nl(&reason, &reason_len);
+            lstrip_nl(&content, &content_len);
+            sb_puts(out, "<think>\n");
+            sb_put(out, reason, reason_len);
+            sb_puts(out, "\n</think>\n\n");
+        }
+        sb_put(out, content, content_len);
+        sb_puts(out, "<|im_end|>\n");
+    }
+    sb_puts(out, "<|im_start|>assistant\n");
+}
+
 void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
+    if (f == CHAT_QWEN3) {
+        render_qwen3(msgs, n, out);
+        return;
+    }
     if (f == CHAT_GLM4) {
         /* System messages first (in order), then the other turns; no default system message. */
         sb_puts(out, "[gMASK]<sop>");

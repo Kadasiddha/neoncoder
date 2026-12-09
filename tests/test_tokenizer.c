@@ -155,8 +155,13 @@ static void check_builtin(const tok_t *t) {
     EXPECT(tok_special(t, "<|im_end|>") == eos && eos == 151645, "eos is <|im_end|> (%d)", eos);
     EXPECT(tok_special(t, "<|endoftext|>") == 151643, "<|endoftext|> id");
     EXPECT(tok_special(t, "<tool_call>") == 151657, "user-defined added token <tool_call>");
-    EXPECT(tok_special(t, "[PAD151665]") == -1 && !tok_is_special(t, 151665),
+    /* Qwen2.5 pads its vocabulary from 151665, Qwen3 from 151669 (151665-151668 are <tool_response>, </tool_response>, <think>, </think>). */
+    EXPECT(tok_special(t, "[PAD151935]") == -1 && !tok_is_special(t, 151935),
            "unused [PAD] entries are not added tokens");
+    if (tok_special(t, "<think>") >= 0)
+        EXPECT(tok_special(t, "<think>") == 151667 && tok_special(t, "</think>") == 151668 &&
+                   tok_special(t, "<tool_response>") == 151665,
+               "Qwen3 added tokens <think>, </think>, <tool_response>");
     EXPECT(tok_is_special(t, 151644) && !tok_is_special(t, 100) && !tok_is_special(t, -1) &&
                !tok_is_special(t, tok_n_vocab(t)),
            "tok_is_special bounds");
