@@ -26,6 +26,19 @@ static int checks = 0;
 
 /* Tiny qwen2 model: 2 layers, d_model 64, 4 query heads sharing 2 KV heads (head_dim 16). */
 enum { L = 2, D = 64, F = 128, H = 4, HKV = 2, HD = D / H, KVD = HKV * HD, V = 96, CTX = 512 };
+/*
+ * Qwen3 variant: head_dim set explicitly (HD3), so the query width H * HD3
+ * differs from d_model; per-head q/k norms and no biases. The g_* values are
+ * the shapes of the model currently being built and checked.
+ */
+enum { HD3 = 32, QMAX = H * HD3, KVMAX = HKV * HD3 };
+static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD;
+static void set_qwen3(int on) {
+    g_qwen3 = on;
+    g_hd = on ? HD3 : HD;
+    g_qd = H * g_hd;
+    g_kvd = HKV * g_hd;
+}
 
 typedef struct {
     uint8_t *p;
@@ -111,16 +124,21 @@ static void build_tensors_seed(unsigned seed) {
 #define T(s) (snprintf(n, sizeof(n), "blk.%d.%s", l, s), n)
         add_f32(T("attn_norm.weight"), D, 1.0f, 0.1f);
         add_f32(T("ffn_norm.weight"), D, 1.0f, 0.1f);
-        add_matrix(T("attn_q.weight"), 2, D, D);
-        add_matrix(T("attn_k.weight"), 2, D, KVD);
-        add_matrix(T("attn_v.weight"), 2, D, KVD);
-        add_matrix(T("attn_output.weight"), 2, D, D);
+        add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
+        add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
+        add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
+        add_matrix(T("attn_output.weight"), 2, (uint64_t)g_qd, D);
         add_matrix(T("ffn_gate.weight"), 2, D, F);
         add_matrix(T("ffn_up.weight"), 2, D, F);
         add_matrix(T("ffn_down.weight"), 8, F, D);
-        add_f32(T("attn_q.bias"), D, 0.0f, 0.1f);
-        add_f32(T("attn_k.bias"), KVD, 0.0f, 0.1f);
-        add_f32(T("attn_v.bias"), KVD, 0.0f, 0.1f);
+        if (g_qwen3) {
+            add_f32(T("attn_q_norm.weight"), (uint64_t)g_hd, 1.0f, 0.2f);
+            add_f32(T("attn_k_norm.weight"), (uint64_t)g_hd, 1.0f, 0.2f);
+        } else {
+            add_f32(T("attn_q.bias"), D, 0.0f, 0.1f);
+            add_f32(T("attn_k.bias"), KVD, 0.0f, 0.1f);
+            add_f32(T("attn_v.bias"), KVD, 0.0f, 0.1f);
+        }
 #undef T
     }
 }
@@ -140,7 +158,7 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     u32(&b, 0x46554747u);
     u32(&b, 3);
     u64(&b, (uint64_t)count);
-    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0));
+    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0) + (g_qwen3 ? 2 : 0));
     char key[96];
     str(&b, "general.architecture"); u32(&b, 8); str(&b, arch);
 #define K(s) (snprintf(key, sizeof(key), "%s.%s", arch, s), key)
@@ -152,6 +170,10 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     kv_u32(&b, K("context_length"), CTX);
     kv_f32(&b, K("attention.layer_norm_rms_epsilon"), 1e-6f);
     kv_f32(&b, K("rope.freq_base"), 10000.0f);
+    if (g_qwen3) {
+        kv_u32(&b, K("attention.key_length"), (uint32_t)g_hd);
+        kv_u32(&b, K("attention.value_length"), (uint32_t)g_hd);
+    }
     if (w_rope_dims) kv_u32(&b, K("rope.dimension_count"), (uint32_t)w_rope_dims);
     if (w_rope_factor > 0) {
         str(&b, K("rope.scaling.type")); u32(&b, 8); str(&b, "linear");
@@ -254,16 +276,17 @@ static void rope(double *v, int heads, int pos) {
         for (int i = 0; i < ref_dims / 2; i++) {
             double th = pos * ref_pos_scale * pow(10000.0, -2.0 * i / ref_dims);
             int ia = ref_neox ? i : 2 * i, ib = ref_neox ? i + ref_dims / 2 : 2 * i + 1;
-            double a = v[h * HD + ia], b = v[h * HD + ib];
-            v[h * HD + ia] = a * cos(th) - b * sin(th);
-            v[h * HD + ib] = a * sin(th) + b * cos(th);
+            double a = v[h * g_hd + ia], b = v[h * g_hd + ib];
+            v[h * g_hd + ia] = a * cos(th) - b * sin(th);
+            v[h * g_hd + ib] = a * sin(th) + b * cos(th);
         }
 }
 
 /* Independent double-precision forward pass over all tokens; logits [n][V]. */
 static double *reference(const int32_t *ids, int n) {
-    double *x = calloc((size_t)n * D, sizeof(double)), *kc = calloc((size_t)L * n * KVD, sizeof(double));
-    double *vc = calloc((size_t)L * n * KVD, sizeof(double)), *logits = malloc(sizeof(double) * n * V);
+    int hd = g_hd, qd = g_qd, kvd = g_kvd;
+    double *x = calloc((size_t)n * D, sizeof(double)), *kc = calloc((size_t)L * n * kvd, sizeof(double));
+    double *vc = calloc((size_t)L * n * kvd, sizeof(double)), *logits = malloc(sizeof(double) * n * V);
     double *emb = dequant(find("token_embd.weight"));
     for (int t = 0; t < n; t++) memcpy(x + (size_t)t * D, emb + (size_t)ids[t] * D, sizeof(double) * D);
     free(emb);
@@ -271,32 +294,38 @@ static double *reference(const int32_t *ids, int n) {
     for (int l = 0; l < L; l++) {
 #define T(s) (snprintf(nm, sizeof(nm), "blk.%d.%s", l, s), find(nm))
         for (int t = 0; t < n; t++) {
-            double h[D], q[D], k[KVD], v[KVD], att[D], o[D];
+            double h[D], q[QMAX], k[KVMAX], v[KVMAX], att[QMAX], o[D];
             rms(x + (size_t)t * D, T("attn_norm.weight")->data, h, D);
             matvec(T("attn_q.weight"), h, q);
             matvec(T("attn_k.weight"), h, k);
             matvec(T("attn_v.weight"), h, v);
-            const float *bq = T("attn_q.bias")->data, *bk = T("attn_k.bias")->data, *bv = T("attn_v.bias")->data;
-            for (int i = 0; i < D; i++) q[i] += bq[i];
-            for (int i = 0; i < KVD; i++) k[i] += bk[i], v[i] += bv[i];
+            if (T("attn_q.bias")) {
+                const float *bq = T("attn_q.bias")->data, *bk = T("attn_k.bias")->data, *bv = T("attn_v.bias")->data;
+                for (int i = 0; i < qd; i++) q[i] += bq[i];
+                for (int i = 0; i < kvd; i++) k[i] += bk[i], v[i] += bv[i];
+            }
+            if (T("attn_q_norm.weight")) { /* Qwen3: RMSNorm over each head before RoPE */
+                for (int hh = 0; hh < H; hh++) rms(q + hh * hd, T("attn_q_norm.weight")->data, q + hh * hd, hd);
+                for (int hh = 0; hh < HKV; hh++) rms(k + hh * hd, T("attn_k_norm.weight")->data, k + hh * hd, hd);
+            }
             rope(q, H, t);
             rope(k, HKV, t);
-            memcpy(kc + ((size_t)l * n + t) * KVD, k, sizeof(k));
-            memcpy(vc + ((size_t)l * n + t) * KVD, v, sizeof(v));
+            memcpy(kc + ((size_t)l * n + t) * kvd, k, sizeof(double) * kvd);
+            memcpy(vc + ((size_t)l * n + t) * kvd, v, sizeof(double) * kvd);
             for (int hh = 0; hh < H; hh++) {
                 int kvh = hh / (H / HKV);
                 double *sc = malloc(sizeof(double) * (t + 1)), mx = -1e300, sum = 0;
                 for (int p = 0; p <= t; p++) {
                     double s = 0;
-                    for (int i = 0; i < HD; i++) s += q[hh * HD + i] * kc[((size_t)l * n + p) * KVD + kvh * HD + i];
-                    sc[p] = s / sqrt((double)HD);
+                    for (int i = 0; i < hd; i++) s += q[hh * hd + i] * kc[((size_t)l * n + p) * kvd + kvh * hd + i];
+                    sc[p] = s / sqrt((double)hd);
                     if (sc[p] > mx) mx = sc[p];
                 }
                 for (int p = 0; p <= t; p++) sum += (sc[p] = exp(sc[p] - mx));
-                for (int i = 0; i < HD; i++) {
+                for (int i = 0; i < hd; i++) {
                     double a = 0;
-                    for (int p = 0; p <= t; p++) a += sc[p] * vc[((size_t)l * n + p) * KVD + kvh * HD + i];
-                    att[hh * HD + i] = a / sum;
+                    for (int p = 0; p <= t; p++) a += sc[p] * vc[((size_t)l * n + p) * kvd + kvh * hd + i];
+                    att[hh * hd + i] = a / sum;
                 }
                 free(sc);
             }
@@ -360,12 +389,12 @@ static void expect_load_error(const char *what, char *path, const char *needle) 
 
 /* Loads a synthetic model with the given RoPE variant and checks it against the double reference. */
 static void check_model(const char *arch, int rope_dims, float factor, int full) {
-    w_rope_dims = rope_dims == HD ? 0 : rope_dims;
+    w_rope_dims = rope_dims == g_hd ? 0 : rope_dims;
     w_rope_factor = factor;
-    ref_neox = !strcmp(arch, "qwen2");
+    ref_neox = !strcmp(arch, "qwen2") || !strcmp(arch, "qwen3");
     ref_dims = rope_dims;
     ref_pos_scale = factor > 0 ? 1.0 / factor : 1.0;
-    printf("-- %s, rope over %d of %d dims, linear scaling %g\n", arch, rope_dims, HD, factor > 0 ? factor : 1.0);
+    printf("-- %s, rope over %d of %d dims, linear scaling %g\n", arch, rope_dims, g_hd, factor > 0 ? factor : 1.0);
     char *path = write_model(arch, NULL, NULL, 999, 0, H);
     w_rope_dims = 0;
     w_rope_factor = 0;
@@ -376,7 +405,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     EXPECT(m != NULL && mp != NULL, "%s load: %s", arch, err);
     if (!m || !mp) return;
     EXPECT(m->n_layer == L && m->d_model == D && m->n_head == H && m->n_head_kv == HKV &&
-               m->head_dim == HD && m->n_vocab == V && m->output.type == 8,
+               m->head_dim == g_hd && m->q_dim == g_qd && m->n_vocab == V && m->output.type == 8,
            "hyperparameters");
 
     /* 150 tokens: crosses the 64-token batch and 64-position attention chunk boundaries. */
@@ -547,6 +576,16 @@ int main(void) {
 
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
     check_speculative();
+
+    /* Qwen3: explicit head_dim (query width 128 vs d_model 64), per-head q/k norms, no biases.
+     * (check_speculative already freed the previous tensors.) */
+    set_qwen3(1);
+    build_tensors_seed(77);
+    check_model("qwen3", HD3, 0, 1);
+    expect_load_error("q_norm stored as f16, not f32",
+                      write_model("qwen3", NULL, "blk.0.attn_q_norm.weight", 1, 0, H), "attn_q_norm");
+    set_qwen3(0);
+
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

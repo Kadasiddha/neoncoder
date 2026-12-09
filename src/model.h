@@ -18,12 +18,14 @@ typedef struct {
     const float *attn_norm, *ffn_norm;
     nc_weight_t wq, wk, wv, wo, w_gate, w_up, w_down;
     const float *bq, *bk, *bv;
+    const float *q_norm, *k_norm; /* Qwen3: RMSNorm over each head's query / key (head_dim weights), else NULL */
     const float *attn_post_norm, *ffn_post_norm; /* GLM-4: norms on the attention / MLP outputs, else NULL */
     int fused_gate_up; /* w_up holds [gate; up] (2 * d_ff rows) and w_gate is unused */
 } nc_layer_t;
 
 typedef struct {
     int n_layer, d_model, d_ff, n_head, n_head_kv, head_dim, n_vocab, n_ctx_train;
+    int q_dim;             /* n_head * head_dim: equals d_model except where head_dim is set explicitly (Qwen3) */
     float rope_base, norm_eps;
     int rope_dims;         /* leading dims of each head that are rotated (<= head_dim) */
     int rope_neox;         /* 1: pairs (i, i + rope_dims/2) as in qwen2; 0: adjacent pairs as in llama */

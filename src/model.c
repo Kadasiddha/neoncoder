@@ -113,9 +113,10 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
         if (gguf_str_eq(arch_s, "qwen2")) arch = "qwen2";
         else if (gguf_str_eq(arch_s, "llama")) arch = "llama";
         else if (gguf_str_eq(arch_s, "glm4")) arch = "glm4";
+        else if (gguf_str_eq(arch_s, "qwen3")) arch = "qwen3";
     }
     if (!arch) {
-        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, llama, glm4)",
+        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, qwen3, llama, glm4)",
                 arch_s.ptr ? (int)(arch_s.len > 64 ? 64 : arch_s.len) : 0, arch_s.ptr ? arch_s.ptr : "");
         goto fail;
     }
@@ -151,17 +152,33 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
             m->rope_pos_scale = 1.0f / factor;
         }
     }
-    if (m->d_model % m->n_head || m->n_head % m->n_head_kv || m->n_head / m->n_head_kv > 64) {
+    if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv || m->n_head / m->n_head_kv > 64) {
         set_err(err, errlen, "inconsistent or unsupported head counts");
         goto fail;
     }
-    m->head_dim = m->d_model / m->n_head;
+    /* Qwen3 sets the head size explicitly (n_head * head_dim may differ from d_model); others derive it. */
+    int key_len = 0, value_len = 0;
+    if (get_int(g, arch, "attention.key_length", &key_len)) {
+        if (!get_int(g, arch, "attention.value_length", &value_len)) value_len = key_len;
+        if (key_len < 1 || value_len != key_len) {
+            set_err(err, errlen, "unsupported attention key/value lengths %d/%d", key_len, value_len);
+            goto fail;
+        }
+        m->head_dim = key_len;
+    } else {
+        if (m->d_model % m->n_head) {
+            set_err(err, errlen, "inconsistent or unsupported head counts");
+            goto fail;
+        }
+        m->head_dim = m->d_model / m->n_head;
+    }
+    m->q_dim = m->n_head * m->head_dim;
     if (!get_int(g, arch, "rope.dimension_count", &m->rope_dims)) m->rope_dims = m->head_dim;
     if (m->rope_dims > m->head_dim || m->rope_dims % 8) {
         set_err(err, errlen, "unsupported rope dimension count %d (head_dim %d)", m->rope_dims, m->head_dim);
         goto fail;
     }
-    if (m->head_dim % 16 || m->head_dim > MAX_HEAD_DIM || m->d_model % 32 || m->d_ff % 32) {
+    if (m->head_dim % 16 || m->head_dim > MAX_HEAD_DIM || m->d_model % 32 || m->d_ff % 32 || m->q_dim % 32) {
         set_err(err, errlen, "unsupported dimensions (head_dim %d, d_model %d, d_ff %d)",
                 m->head_dim, m->d_model, m->d_ff);
         goto fail;
@@ -196,10 +213,10 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
 #define NAME(s) (snprintf(n, sizeof(n), "blk.%d.%s", i, s), n)
         if (!(L->attn_norm = want_f32(g, NAME("attn_norm.weight"), (uint64_t)m->d_model, 0, err, errlen)) ||
             !(L->ffn_norm = want_f32(g, NAME("ffn_norm.weight"), (uint64_t)m->d_model, 0, err, errlen)) ||
-            !want_matrix(g, NAME("attn_q.weight"), m->d_model, m->d_model, &L->wq, err, errlen) ||
+            !want_matrix(g, NAME("attn_q.weight"), m->d_model, m->q_dim, &L->wq, err, errlen) ||
             !want_matrix(g, NAME("attn_k.weight"), m->d_model, kvd, &L->wk, err, errlen) ||
             !want_matrix(g, NAME("attn_v.weight"), m->d_model, kvd, &L->wv, err, errlen) ||
-            !want_matrix(g, NAME("attn_output.weight"), m->d_model, m->d_model, &L->wo, err, errlen) ||
+            !want_matrix(g, NAME("attn_output.weight"), m->q_dim, m->d_model, &L->wo, err, errlen) ||
             !want_matrix(g, NAME("ffn_down.weight"), m->d_ff, m->d_model, &L->w_down, err, errlen))
             goto fail;
         /* GLM-4 stores gate and up as one [gate; up] matrix. */
@@ -212,9 +229,11 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
         }
         /* Qwen2 has q/k/v biases; tolerate their absence but not a wrong shape. */
         char berr[256] = "";
-        L->bq = want_f32(g, NAME("attn_q.bias"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
+        L->bq = want_f32(g, NAME("attn_q.bias"), (uint64_t)m->q_dim, 1, berr, sizeof(berr));
         L->bk = want_f32(g, NAME("attn_k.bias"), (uint64_t)kvd, 1, berr, sizeof(berr));
         L->bv = want_f32(g, NAME("attn_v.bias"), (uint64_t)kvd, 1, berr, sizeof(berr));
+        L->q_norm = want_f32(g, NAME("attn_q_norm.weight"), (uint64_t)m->head_dim, 1, berr, sizeof(berr));
+        L->k_norm = want_f32(g, NAME("attn_k_norm.weight"), (uint64_t)m->head_dim, 1, berr, sizeof(berr));
         L->attn_post_norm = want_f32(g, NAME("post_attention_norm.weight"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
         L->ffn_post_norm = want_f32(g, NAME("post_ffw_norm.weight"), (uint64_t)m->d_model, 1, berr, sizeof(berr));
         if (berr[0]) {
@@ -343,13 +362,15 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->v_cache = malloc(kv_elt * cache);
     c->x = malloc(sizeof(float) * BATCH * d);
     c->h = malloc(sizeof(float) * BATCH * d);
-    c->q = malloc(sizeof(float) * BATCH * d);
+    c->q = malloc(sizeof(float) * BATCH * m->q_dim);
     c->k = malloc(sizeof(float) * BATCH * kvd);
     c->v = malloc(sizeof(float) * BATCH * kvd);
-    c->att = malloc(sizeof(float) * BATCH * d);
+    c->att = malloc(sizeof(float) * BATCH * m->q_dim);
     c->gate = malloc(sizeof(float) * BATCH * 2 * f); /* fused gate+up writes 2 * d_ff per token */
     c->up = malloc(sizeof(float) * BATCH * f);
-    c->xq = malloc(sizeof(q8_block_t) * BATCH * (size_t)((f > d ? f : d) / 32));
+    int widest = f > d ? f : d;
+    if (m->q_dim > widest) widest = m->q_dim;
+    c->xq = malloc(sizeof(q8_block_t) * BATCH * (size_t)(widest / 32));
     size_t rope = (size_t)n_ctx * (size_t)(m->head_dim / 2);
     c->rope_cos = malloc(sizeof(float) * rope);
     c->rope_sin = malloc(sizeof(float) * rope);
@@ -809,7 +830,7 @@ static int attn_queries(const attn_job_t *j, int t0, int nt, int h0, int hpi, co
     for (int k = 0; k < nq; k++) {
         int t = t0 + k / hpi, h = h0 + k % hpi;
         len[k] = j->pos0 + t + 1;
-        q[k] = j->c->q + (size_t)t * m->d_model + h * m->head_dim;
+        q[k] = j->c->q + (size_t)t * m->q_dim + h * m->head_dim;
     }
     return nq;
 }
@@ -851,7 +872,7 @@ static void attn_worker(void *arg, int ith, int nth) {
         }
         for (int k = 0; k < nq; k++) {
             int t = t0 + k / hpi, h = h0 + k % hpi;
-            float *out = c->att + (size_t)t * m->d_model + h * hd;
+            float *out = c->att + (size_t)t * m->q_dim + h * hd;
             float inv = 1.0f / sm[2 * k + 1];
             for (int i = 0; i < hd; i += 4) vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(st + (size_t)k * hd + i), inv));
         }
@@ -915,7 +936,7 @@ static void attn_merge_worker(void *arg, int ith, int nth) {
             size_t slot = (size_t)gq * c->attn_chunks + ch;
             attn_merge(&M, &S, st, c->part_ms[2 * slot], c->part_ms[2 * slot + 1], c->part_a + slot * hd, hd, ch == 0);
         }
-        float *out = c->att + (size_t)t * m->d_model + h * hd;
+        float *out = c->att + (size_t)t * m->q_dim + h * hd;
         float inv = 1.0f / S;
         for (int i = 0; i < hd; i += 4) vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(st + i), inv));
     }
@@ -929,7 +950,7 @@ static void add_bias(float *y, const float *b, int n, int dim) {
 
 static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
     const nc_model_t *m = c->m;
-    int d = m->d_model, f = m->d_ff, hd = m->head_dim, kvd = m->n_head_kv * hd;
+    int d = m->d_model, f = m->d_ff, hd = m->head_dim, kvd = m->n_head_kv * hd, qd = m->q_dim;
     for (int t = 0; t < n; t++) embed_row(&m->tok_embd, tok[t], c->x + (size_t)t * d);
 
     for (int l = 0; l < m->n_layer; l++) {
@@ -945,11 +966,15 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
             matmul(c, &L->wk, c->h, n, c->k, 1);
             matmul(c, &L->wv, c->h, n, c->v, 1);
         }
-        add_bias(c->q, L->bq, n, d);
+        add_bias(c->q, L->bq, n, qd);
         add_bias(c->k, L->bk, n, kvd);
         add_bias(c->v, L->bv, n, kvd);
+        if (L->q_norm) /* Qwen3: normalize each head's query and key before rotating them */
+            for (int i = 0; i < n * m->n_head; i++) rmsnorm(c->q + (size_t)i * hd, c->q + (size_t)i * hd, L->q_norm, hd, m->norm_eps);
+        if (L->k_norm)
+            for (int i = 0; i < n * m->n_head_kv; i++) rmsnorm(c->k + (size_t)i * hd, c->k + (size_t)i * hd, L->k_norm, hd, m->norm_eps);
         for (int t = 0; t < n; t++) {
-            rope(c, c->q + (size_t)t * d, m->n_head, c->pos + t);
+            rope(c, c->q + (size_t)t * qd, m->n_head, c->pos + t);
             rope(c, c->k + (size_t)t * kvd, m->n_head_kv, c->pos + t);
         }
         size_t base = ((size_t)l * c->n_ctx + c->pos) * kvd;
