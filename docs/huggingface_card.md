@@ -9,13 +9,13 @@ tags:
 - code
 ---
 
-# Qwen2.5-Coder, DeepSeek-Coder and GLM-4 on neoncoder
+# Qwen2.5-Coder, Qwen3, DeepSeek-Coder and GLM-4 on neoncoder
 
 [neoncoder](https://github.com/Kadasiddha/neoncoder) is a small,
 dependency-free C inference engine with hand-written ARM NEON kernels for
 macOS (Apple Silicon) and AArch64 Linux. This page shows how Qwen's official
-**Qwen2.5-Coder-Instruct GGUF** files (plus DeepSeek-Coder-1.3B-Instruct and
-GLM-4-9B-0414) run on it, measured side by side with llama.cpp on the same
+**Qwen2.5-Coder-Instruct GGUF** files (plus Qwen3-0.6B/1.7B,
+DeepSeek-Coder-1.3B-Instruct and GLM-4-9B-0414) run on it, measured side by side with llama.cpp on the same
 machine.
 
 This repository contains no model weights. Download the GGUF files from the
@@ -36,7 +36,7 @@ git clone https://github.com/Kadasiddha/neoncoder && cd neoncoder && make
 
 Measured on a MacBook Air M1, 16 GB (details below):
 
-- **Half the memory:** peak RSS is 44-57% of llama.cpp's (7B: 4.15 GB vs
+- **Half the memory:** peak RSS is 43-57% of llama.cpp's (7B: 4.15 GB vs
   8.72 GB), because the weights are memory-mapped and repacked in place.
 - **Faster start-up:** 7B loads in 0.69 s vs 1.64 s.
 - **Exact mode:** `--precise` matches a float64 reference ~10,000x more
@@ -71,6 +71,20 @@ quantization support, and the fastest prompt processing on Q4_0 models.
 | Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 45 / 55 (81%) | 13.3 / 13.9 (96%) | 0.69 s / 1.64 s | 4.15 GB / 8.72 GB |
 | DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 282 / 249 (113%) | 42.5 / 41.5 (102%) | 0.25 s / 1.57 s | 1.38 GB / 3.14 GB |
 | GLM-4-9B-0414 | Q4_0 | 5.48 GB | 30 / 38 (80%) | 10.3 / 10.9 (94%) | 2.04 s / 4.23 s | 5.14 GB / 8.96 GB |
+| Qwen3-0.6B | Q8_0 | 0.64 GB | 739 / 771 (96%) | 88.7 / 86.2 (103%) | 0.11 s / 0.76 s | 0.67 GB / 1.57 GB |
+| Qwen3-1.7B | Q8_0 | 1.83 GB | 283 / 290 (98%) | 31.7 / 31.1 (102%) | 0.38 s / 2.32 s | 1.86 GB / 3.78 GB |
+
+**Qwen3** (Qwen's official Q8_0 GGUF files, Apache 2.0; architecture `qwen3`,
+with per-head query/key norms and an explicit head size): accuracy on a
+57-token code prompt vs exact float64 math is on par with llama.cpp. KL mean
+2.7e-03 vs 2.7e-03 (0.6B) and 3.9e-04 vs 3.1e-04 (1.7B); both engines pick
+the same next token at every position, and `--precise` is at KL ~1e-12.
+Qwen3's default-mode error is higher than Qwen2.5's for both engines: it
+comes from the model's activations, not the engine. Greedy text identical to
+llama.cpp: 2 of 5 prompts fully (0.6B), 1 of 5 (1.7B); divergences are at
+near-ties. Qwen3-4B/8B use Q4_K_M files: the Q4_K/Q5_K kernels are in and
+tested, the real-model comparison is still to come.
+
 
 **Accuracy** (logits for a 34-token code prompt vs an exact float64
 computation of the same quantized model; greedy text compared token by token
@@ -86,7 +100,7 @@ on 5 prompts):
 | GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
 
 
-- Generation speed is 92-102% of llama.cpp; prompt processing is
+- Generation speed is 92-103% of llama.cpp; prompt processing is
   80-113%. llama.cpp's batched kernels are still faster on most models.
 - Speculative decoding (`--draft` with the 0.5B model) makes the 7B generate
   1.7-1.8x faster on code and 1.25x on prose, with output identical to plain
@@ -94,7 +108,7 @@ on 5 prompts):
   neoncoder is ahead on 2 of 4 prompts, even on 1 and 5% behind on 1.
 - neoncoder memory-maps the file and repacks the int8 matrices in place at
   start-up (load time includes this), keeping one copy of the weights:
-  peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B); load 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
+  peak memory is 43-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B); load 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
 - Accuracy is on par with llama.cpp in the default int8 mode, also on long
   prompts (2,686 tokens: KL 4.6e-04 vs llama.cpp's 3.0e-04, both 100% top-1
   vs exact math); `--precise` keeps activations and the attention cache in

@@ -39,7 +39,7 @@ Measured on a MacBook Air M1 (16 GB); details and raw numbers are in
 | | neoncoder | llama.cpp (b12845, CPU) |
 |---|---|---|
 | Peak memory, Qwen2.5-Coder-7B | **4.15 GB** | 8.72 GB |
-| Peak memory, all 6 models tested | **44-57% of llama.cpp's** | 100% |
+| Peak memory, all 8 models tested | **43-57% of llama.cpp's** | 100% |
 | Load time, 7B / GLM-4-9B | **0.69 s / 2.04 s** | 1.64 s / 4.23 s |
 | Closeness to exact math (`--precise`) | **~10,000x closer** (KL ~1e-12) | int8/fp16 rounding only (KL ~1e-3 to 1e-4) |
 | DeepSeek-Coder-1.3B (Q8_0) speed | **113% prompt, 102% generation** | 100% |
@@ -68,8 +68,8 @@ Measured on a MacBook Air M1 (16 GB); details and raw numbers are in
 
 **When llama.cpp is the better choice:** you want GPU (Metal/CUDA)
 acceleration, model families or quantization formats neoncoder doesn't
-support (it covers Qwen2/2.5, Llama-architecture models such as
-DeepSeek-Coder, and GLM-4 in Q4_0, Q4_1, Q8_0 and Q6_K), or the fastest
+support (it covers Qwen2/2.5, Qwen3, Llama-architecture models such as
+DeepSeek-Coder, and GLM-4 in Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K), or the fastest
 prompt processing on Q4_0 models, where llama.cpp is still 4-20% faster.
 Single-token generation is within 2-8% either way.
 
@@ -88,7 +88,7 @@ server work and are checked against independent references (see
 [Testing](#testing) and [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp)).
 
 - [x] Quantized kernels, NEON with plain-C references, multi-threaded:
-      Q4_0, Q4_1, Q8_0 and Q6_K weights, each with fp32 or int8 activations
+      Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K weights, each with fp32 or int8 activations
       (`SDOT`, with a fallback for CPUs without it).
       The GGUF file is memory-mapped; weight blocks are byte-compatible with
       GGUF, so `--precise` reads them straight from the mapping.
@@ -174,6 +174,20 @@ percentages are neoncoder as a share of llama.cpp):
 | Qwen2.5-Coder-7B | Q4_0 | 4.43 GB | 45 / 55 (81%) | 13.3 / 13.9 (96%) | 0.69 s / 1.64 s | 4.15 GB / 8.72 GB |
 | DeepSeek-Coder-1.3B | Q8_0 | 1.43 GB | 282 / 249 (113%) | 42.5 / 41.5 (102%) | 0.25 s / 1.57 s | 1.38 GB / 3.14 GB |
 | GLM-4-9B-0414 | Q4_0 | 5.48 GB | 30 / 38 (80%) | 10.3 / 10.9 (94%) | 2.04 s / 4.23 s | 5.14 GB / 8.96 GB |
+| Qwen3-0.6B | Q8_0 | 0.64 GB | 739 / 771 (96%) | 88.7 / 86.2 (103%) | 0.11 s / 0.76 s | 0.67 GB / 1.57 GB |
+| Qwen3-1.7B | Q8_0 | 1.83 GB | 283 / 290 (98%) | 31.7 / 31.1 (102%) | 0.38 s / 2.32 s | 1.86 GB / 3.78 GB |
+
+**Qwen3** (Qwen's official Q8_0 GGUF files, Apache 2.0; architecture `qwen3`,
+with per-head query/key norms and an explicit head size): accuracy on a
+57-token code prompt vs exact float64 math is on par with llama.cpp. KL mean
+2.7e-03 vs 2.7e-03 (0.6B) and 3.9e-04 vs 3.1e-04 (1.7B); both engines pick
+the same next token at every position, and `--precise` is at KL ~1e-12.
+Qwen3's default-mode error is higher than Qwen2.5's for both engines: it
+comes from the model's activations, not the engine. Greedy text identical to
+llama.cpp: 2 of 5 prompts fully (0.6B), 1 of 5 (1.7B); divergences are at
+near-ties. Qwen3-4B/8B use Q4_K_M files: the Q4_K/Q5_K kernels are in and
+tested, the real-model comparison is still to come.
+
 
 
 **Accuracy** — logits for a 34-token code prompt compared with an exact
@@ -220,7 +234,7 @@ prose prompt 13.2 vs 14.9.
 
 **What this shows**
 
-- **Generation speed:** 92-102% of llama.cpp single-model generation.
+- **Generation speed:** 92-103% of llama.cpp single-model generation.
   Single-token generation is bound by memory bandwidth, and neoncoder's matvec reaches about 54 GB/s of the M1's ~68 GB/s; on DeepSeek-Coder's Q8_0 weights it is slightly faster than llama.cpp.
 - **Prompt processing:** 80-113% of llama.cpp. Weights are repacked into 4-row groups at load so one int8 dot-product kernel serves 4 rows x up to 8 tokens from registers; DeepSeek-Coder (Q8_0) is faster than llama.cpp, the Q4_0 models 80-96%. llama.cpp's
   batched kernels are still faster on most models.
@@ -229,7 +243,7 @@ prose prompt 13.2 vs 14.9.
   on par with llama.cpp's own speculative decoding (ahead on 2 of 4 prompts).
 - **Startup and memory:** neoncoder memory-maps the file and repacks the
   int8 matrices in place at start-up, so it holds one copy of the weights:
-  peak memory is 44-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B). Load time includes repacking: 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
+  peak memory is 43-57% of llama.cpp's (e.g. 4.15 GB vs 8.72 GB for the 7B). Load time includes repacking: 0.09-2.04 s vs llama.cpp's 0.28-4.23 s.
 - **Long prompts stay accurate:** on a 2,686-token code prompt (last 64
   positions vs exact float64 math), neoncoder's default mode has KL 4.6e-04
   and llama.cpp's 3.0e-04, both picking the exact-math token 100% of the

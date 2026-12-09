@@ -1,11 +1,17 @@
 # neoncoder: status and to-do
 
-Last updated: 2026-12-09. Test machine: MacBook Air M1, 16 GB, 512 GB SSD.
+Last updated: 2026-12-10. Test machine: MacBook Air M1, 16 GB, 512 GB SSD.
 Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 
 ## Pending
 
 ### Next up
+- [ ] **Qwen3-4B (Q4_K_M) and Qwen3-8B** real-model tests (float64 reference +
+      llama.cpp comparison): engine support is done (qwen3 + Q4_K/Q5_K);
+      downloads kept failing with connection resets on 2026-12-10, retry.
+- [ ] **README + Hugging Face card: Qwen3 section** (0.6B and 1.7B results,
+      note that Qwen3's int8 error is a property of the model: llama.cpp's is
+      the same or higher). Re-upload the card afterwards.
 - [ ] **7B long-context benchmark vs llama.cpp** (depth 0 / 2048 / 4096,
       `bench_model ... 0 <depth>` vs `llama-bench -d <depth>`). Needs ~3 GB
       more free RAM than the machine usually has (close browsers, WhatsApp).
@@ -22,8 +28,12 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 - [ ] Prompt processing on Q4_0 (80-96% of llama.cpp): the 4-row x 8-token
       kernel already issues ~3.8 of the M1's 4 vector instructions per cycle,
       so gains must come from fewer instructions per dot product, not tuning.
-- [ ] More models: Qwen3-Coder variants, other small coding models; a tiny
-      model (e.g. MiniMind-size) for CI.
+- [ ] More architectures that fit 16 GB: Phi-4-mini (phi3: fused QKV,
+      partial rotary, LongRoPE; medium), Gemma 4 (sliding + full attention;
+      large), Qwen3.5-9B (hybrid linear attention; large). Not feasible on
+      this machine: Qwen3.8 / Qwen3-Coder MoE (20 GB+), MiniMax-M3 (427B).
+- [ ] Repacked 4-row kernel for Q4_K/Q5_K (batched speed is ~62% of
+      repacked Q4_0).
 - [ ] Integration guides: `neoncoder serve` as the local OpenAI-compatible
       backend for n8n, Dify, Continue, Aider.
 - [ ] Linux numbers on real AArch64 hardware (Raspberry Pi 5, Graviton).
@@ -41,8 +51,13 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 ### Engine
 - Zero-dependency C11 engine, hand-written NEON kernels (SDOT with a
   fallback for CPUs without it), macOS Apple Silicon + AArch64 Linux.
-- Models: Qwen2.5-Coder 0.5B-7B (qwen2), DeepSeek-Coder (llama
-  architecture), GLM-4-9B (glm4). Weights: Q4_0, Q4_1, Q8_0, Q6_K.
+- Models: Qwen2.5-Coder 0.5B-7B (qwen2), Qwen3 0.6B-8B (qwen3: explicit
+  head_dim, per-head q/k norms), DeepSeek-Coder (llama architecture),
+  GLM-4-9B (glm4). Weights: Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K.
+- Qwen3 verified (2026-12-10): 0.6B and 1.7B match the float64 reference
+  (precise KL ~1e-12; chat template 6/6 identical to Jinja). 0.6B vs
+  llama.cpp: generation 88.7 vs 86.2 tok/s (103%), prompt 96%, load 0.11 vs
+  0.76 s, memory 0.67 vs 1.57 GB, accuracy equal (KL 2.7e-03 both).
 - Tokenizers (qwen2, deepseek-coder, glm4) match Hugging Face on 100% of
   6,285 / 6,495 / 6,579 test strings; chat templates match
   `apply_chat_template`.

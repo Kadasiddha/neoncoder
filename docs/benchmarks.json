@@ -110,6 +110,115 @@
    ]
   },
   {
+   "name": "Qwen3-0.6B (Q8_0)",
+   "params_b": 0.6,
+   "file": "model.gguf",
+   "file_gb": 0.639446688,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 738.83,
+    "tg": 88.72,
+    "pp_rounds": [
+     701.59,
+     732.37,
+     738.83
+    ],
+    "tg_rounds": [
+     86.92,
+     87.51,
+     88.72
+    ],
+    "load_s": 0.11,
+    "peak_rss_gb": 0.666402816
+   },
+   "llamacpp": {
+    "pp": 771.017163,
+    "tg": 86.189211,
+    "pp_rounds": [
+     755.28737,
+     770.952146,
+     771.017163
+    ],
+    "tg_rounds": [
+     85.454686,
+     86.128577,
+     86.189211
+    ],
+    "load_s": 0.757,
+    "peak_rss_gb": 1.565261824
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.02592156851272288,
+     "kl_mean": 0.002665990090410687,
+     "kl_max": 0.13537681364552043,
+     "top1_vs_exact": 0.9824561403508771
+    },
+    "neoncoder_precise": {
+     "rel_rms": 6.187249496638913e-07,
+     "kl_mean": 2.6198061754368477e-13,
+     "kl_max": 6.253217113799263e-12,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.025362142047035033,
+     "kl_mean": 0.002697667081336699,
+     "kl_max": 0.13537730927009392,
+     "top1_vs_exact": 0.9824561403508771
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.02453973081989616,
+     "kl_mean": 0.002640627487663555,
+     "kl_max": 0.13556175214800928,
+     "top1_vs_exact": 0.9824561403508771
+    },
+    "top1_neoncoder_vs_llamacpp": 1.0,
+    "positions": 57
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 57,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 27,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 4,
+     "identical": false
+    }
+   ]
+  },
+  {
    "name": "DeepSeek-Coder-1.3B (Q8_0)",
    "params_b": 1.35,
    "file": "model.gguf",
@@ -323,6 +432,115 @@
      "llamacpp_tokens": 128,
      "neoncoder_tokens": 128,
      "identical_prefix": 4,
+     "identical": false
+    }
+   ]
+  },
+  {
+   "name": "Qwen3-1.7B (Q8_0)",
+   "params_b": 1.7,
+   "file": "model.gguf",
+   "file_gb": 1.834426016,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 283.39,
+    "tg": 31.68,
+    "pp_rounds": [
+     283.39,
+     281.64,
+     280.49
+    ],
+    "tg_rounds": [
+     21.28,
+     31.68,
+     31.59
+    ],
+    "load_s": 0.38,
+    "peak_rss_gb": 1.86146816
+   },
+   "llamacpp": {
+    "pp": 289.932791,
+    "tg": 31.133386,
+    "pp_rounds": [
+     289.932791,
+     287.698636,
+     284.810962
+    ],
+    "tg_rounds": [
+     20.977016,
+     21.041004,
+     31.133386
+    ],
+    "load_s": 2.317,
+    "peak_rss_gb": 3.77782272
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.03494950207111214,
+     "kl_mean": 0.00039342594508602326,
+     "kl_max": 0.005114242768543792,
+     "top1_vs_exact": 1.0
+    },
+    "neoncoder_precise": {
+     "rel_rms": 9.744204295733573e-07,
+     "kl_mean": 1.1116994837151437e-12,
+     "kl_max": 4.1860039816282225e-11,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.03686826162309431,
+     "kl_mean": 0.00031185636996000106,
+     "kl_max": 0.004466929846618599,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.038060415898711605,
+     "kl_mean": 0.000253139938580361,
+     "kl_max": 0.0029645784150555405,
+     "top1_vs_exact": 1.0
+    },
+    "top1_neoncoder_vs_llamacpp": 1.0,
+    "positions": 57
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 128,
+     "identical": true
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 38,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 28,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 127,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 45,
      "identical": false
     }
    ]
