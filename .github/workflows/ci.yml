@@ -99,7 +99,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Python references
-        run: python -m pip install --quiet tokenizers gguf numpy
+        run: python -m pip install --quiet tokenizers gguf numpy jinja2
       - name: Build
         run: make all
       - name: Tokenizer vs Hugging Face tokenizers
