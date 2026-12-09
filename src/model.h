@@ -8,7 +8,7 @@
 
 /* A 2-D weight matrix in GGUF layout: rows of `cols` elements (ne[0] = cols, ne[1] = rows). */
 typedef struct {
-    uint32_t type; /* GGUF_TYPE_Q4_0, Q4_1, Q8_0 or Q6_K */
+    uint32_t type; /* GGUF_TYPE_Q4_0, Q4_1, Q8_0, Q4_K, Q5_K or Q6_K */
     const void *data;
     int rows, cols;
     void *packed; /* same bytes as data once repacked in place for the int8 kernels (kernels/q4x4.h), else NULL */

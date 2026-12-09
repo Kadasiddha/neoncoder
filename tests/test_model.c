@@ -571,7 +571,7 @@ int main(void) {
     expect_load_error("wrong architecture", write_model("gemma", NULL, NULL, 999, 0, H), "unsupported architecture");
     expect_load_error("missing tensor", write_model("qwen2", "blk.1.ffn_up.weight", NULL, 999, 0, H), "missing tensor 'blk.1.ffn_up.weight'");
     expect_load_error("wrong shape", write_model("qwen2", NULL, "blk.0.attn_k.weight", 999, 3 * KVD, H), "blk.0.attn_k.weight");
-    expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q4_1, Q8_0 and Q6_K");
+    expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K");
     expect_load_error("head counts", write_model("qwen2", NULL, NULL, 999, 0, 3), "head counts");
 
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
