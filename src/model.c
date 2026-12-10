@@ -13,6 +13,7 @@
 #include "kernels/q4q8.h"
 #include "kernels/q41.h"
 #include "kernels/q4x4.h"
+#include "kernels/qkx4.h"
 #include "kernels/q6k.h"
 #include "kernels/q8q8.h"
 #include "model.h"
@@ -276,6 +277,7 @@ struct nc_ctx {
     int kv16;                 /* K/V cache entries are fp16 (int8 contexts) */
     float *x, *h, *q, *k, *v, *att, *gate, *up;
     q8_block_t *xq;
+    float *xsum;                /* per block of xq: scale * sum(qs), for repacked Q4_K */
     float *rope_cos, *rope_sin; /* [n_ctx][head_dim / 2] */
     int attn_q;                 /* max queries per attention item: ATTN_TB * GQA group */
     int attn_chunks;            /* ceil(n_ctx / ATTN_CH) */
@@ -295,18 +297,27 @@ typedef struct {
     atomic_int next;
 } repack_job_t;
 
+/* Bytes of one row of a matrix in its file format (only the repackable types). */
+static size_t row_bytes(const nc_weight_t *w) {
+    switch (w->type) {
+    case GGUF_TYPE_Q4_0: return sizeof(q4_block_t) * (size_t)(w->cols / 32);
+    case GGUF_TYPE_Q8_0: return sizeof(q8_0_block_t) * (size_t)(w->cols / 32);
+    case GGUF_TYPE_Q4_K: return sizeof(q4k_block_t) * (size_t)(w->cols / QK_WEIGHTS);
+    default: return sizeof(q6k_block_t) * (size_t)(w->cols / Q6K_WEIGHTS);
+    }
+}
+
 /*
- * Repacks 4-row groups in place: the repacked layout has exactly the size of
- * the original (4 x 18 or 4 x 34 bytes per block column), so each group is
- * copied to a small buffer and written back interleaved. The written pages
- * become private copies of the file mapping, so memory holds one copy.
+ * Repacks 4-row groups in place: every repacked layout has exactly the size
+ * of the original 4 rows, so each group is copied to a small buffer and
+ * written back interleaved. The written pages become private copies of the
+ * file mapping, so memory holds one copy.
  */
 static void repack_worker(void *arg, int ith, int nth) {
     (void)nth;
     repack_job_t *j = arg;
     const nc_weight_t *w = j->w;
-    int nb = w->cols / 32, q4 = w->type == GGUF_TYPE_Q4_0;
-    size_t group = (q4 ? sizeof(q4_block_t) : sizeof(q8_0_block_t)) * 4 * (size_t)nb;
+    size_t group = 4 * row_bytes(w);
     void *tmp = j->tmp[ith];
     const int chunk = 16;
     for (;;) {
@@ -316,22 +327,32 @@ static void repack_worker(void *arg, int ith, int nth) {
         for (int g = g0; g < g1; g++) {
             unsigned char *p = (unsigned char *)w->packed + (size_t)g * group;
             memcpy(tmp, p, group);
-            if (q4) q4x4_repack(tmp, 4, w->cols, (q4x4_block_t *)p, 0, 4);
-            else q8x4_repack(tmp, 4, w->cols, (q8x4_block_t *)p, 0, 4);
+            switch (w->type) {
+            case GGUF_TYPE_Q4_0: q4x4_repack(tmp, 4, w->cols, (q4x4_block_t *)p, 0, 4); break;
+            case GGUF_TYPE_Q8_0: q8x4_repack(tmp, 4, w->cols, (q8x4_block_t *)p, 0, 4); break;
+            case GGUF_TYPE_Q4_K: q4kx4_repack(tmp, 4, w->cols, (q4kx4_block_t *)p, 0, 4); break;
+            default: q6kx4_repack(tmp, 4, w->cols, (q6kx4_block_t *)p, 0, 4); break;
+            }
         }
     }
 }
 
-/* Repacks a Q4_0 / Q8_0 matrix (rows a multiple of 4) for the int8 kernels. Returns 0 on failure. */
+/*
+ * Repacks a Q4_0 / Q8_0 / Q4_K / Q6_K matrix (rows a multiple of 4; other
+ * matrices keep their format and the row kernels) for the int8 kernels.
+ * Returns 0 on failure.
+ */
 static int pack_weight(nc_weight_t *w, q4_pool_t *pool) {
-    if (w->packed || (w->type != GGUF_TYPE_Q4_0 && w->type != GGUF_TYPE_Q8_0) || w->rows % 4) return 1;
-    size_t block = w->type == GGUF_TYPE_Q4_0 ? sizeof(q4_block_t) : sizeof(q8_0_block_t);
-    size_t bytes = block * (size_t)w->rows * (size_t)(w->cols / 32);
+    if (w->packed || w->rows % 4) return 1;
+    if (w->type != GGUF_TYPE_Q4_0 && w->type != GGUF_TYPE_Q8_0 && w->type != GGUF_TYPE_Q4_K &&
+        w->type != GGUF_TYPE_Q6_K)
+        return 1;
+    size_t bytes = row_bytes(w) * (size_t)w->rows;
     long page = sysconf(_SC_PAGESIZE);
     uintptr_t a = (uintptr_t)w->data & ~((uintptr_t)page - 1);
     uintptr_t e = ((uintptr_t)w->data + bytes + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
     int nth = q4_pool_size(pool);
-    size_t group = block * 4 * (size_t)(w->cols / 32);
+    size_t group = 4 * row_bytes(w);
     void *tmp[256] = {0};
     int ok = 1;
     for (int i = 0; i < nth && ok; i++) ok = (tmp[i] = malloc(group)) != NULL;
@@ -377,6 +398,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     int widest = f > d ? f : d;
     if (m->q_dim > widest) widest = m->q_dim;
     c->xq = malloc(sizeof(q8_block_t) * BATCH * (size_t)(widest / 32));
+    c->xsum = malloc(sizeof(float) * BATCH * (size_t)(widest / 32));
     size_t rope = (size_t)n_ctx * (size_t)(m->head_dim / 2);
     c->rope_cos = malloc(sizeof(float) * rope);
     c->rope_sin = malloc(sizeof(float) * rope);
@@ -392,7 +414,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->logits = malloc(sizeof(float) * (size_t)m->n_vocab);
     c->logits_rows = 1;
     if (!c->pool || !c->k_cache || !c->v_cache || !c->x || !c->h || !c->q || !c->k || !c->v ||
-        !c->att || !c->gate || !c->up || !c->xq || !c->rope_cos || !c->rope_sin || !c->scores ||
+        !c->att || !c->gate || !c->up || !c->xq || !c->xsum || !c->rope_cos || !c->rope_sin || !c->scores ||
         !c->kv_tile || !c->attn_acc || !c->attn_ms || !c->part_a || !c->part_ms || !c->logits) {
         set_err(err, errlen, "out of memory (KV cache needs %.1f MB for n_ctx %d)",
                 2.0 * (double)kv_elt * (double)cache / 1e6, n_ctx);
@@ -432,7 +454,7 @@ void nc_ctx_free(nc_ctx_t *c) {
     if (!c) return;
     q4_pool_destroy(c->pool);
     free(c->k_cache); free(c->v_cache); free(c->x); free(c->h); free(c->q); free(c->k);
-    free(c->v); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->rope_cos);
+    free(c->v); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->xsum); free(c->rope_cos);
     free(c->rope_sin); free(c->scores); free(c->kv_tile); free(c->attn_acc);
     free(c->attn_ms); free(c->part_a); free(c->part_ms); free(c->logits);
     free(c);
@@ -527,10 +549,16 @@ static void packed_multi(nc_ctx_t *c, int k, const nc_weight_t *const *w, float 
         p[i] = w[i]->packed;
         rows[i] = w[i]->rows;
     }
-    if (w[0]->type == GGUF_TYPE_Q4_0)
-        q4x4q8_matmul_multi(k, (const q4x4_block_t *const *)p, rows, w[0]->cols, c->xq, n, y, c->pool);
-    else
-        q8x4q8_matmul_multi(k, (const q8x4_block_t *const *)p, rows, w[0]->cols, c->xq, n, y, c->pool);
+    int cols = w[0]->cols;
+    switch (w[0]->type) {
+    case GGUF_TYPE_Q4_0: q4x4q8_matmul_multi(k, (const q4x4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
+    case GGUF_TYPE_Q8_0: q8x4q8_matmul_multi(k, (const q8x4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
+    case GGUF_TYPE_Q4_K:
+        q8_block_sums(c->xq, (size_t)n * (size_t)(cols / 32), c->xsum);
+        q4kx4q8_matmul_multi(k, (const q4kx4_block_t *const *)p, rows, cols, c->xq, c->xsum, n, y, c->pool);
+        break;
+    default: q6kx4q8_matmul_multi(k, (const q6kx4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
+    }
 }
 
 static int same_packed(const nc_weight_t *a, const nc_weight_t *b) {

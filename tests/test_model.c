@@ -31,11 +31,16 @@ enum { L = 2, D = 64, F = 128, H = 4, HKV = 2, HD = D / H, KVD = HKV * HD, V = 9
  * differs from d_model; per-head q/k norms and no biases. The g_* values are
  * the shapes of the model currently being built and checked.
  */
-enum { HD3 = 32, QMAX = H * HD3, KVMAX = HKV * HD3 };
-static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD;
-static void set_qwen3(int on) {
-    g_qwen3 = on;
-    g_hd = on ? HD3 : HD;
+enum { HD3 = 32, HDK = 64, QMAX = H * HDK, KVMAX = HKV * HDK };
+/*
+ * K-quant variant (g_kquant): Qwen3 with head_dim HDK, so attn_output has 256
+ * columns and is stored as Q4_K (layer 0) and Q6_K (layer 1), which int8
+ * contexts repack into 4-row groups.
+ */
+static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD, g_kquant = 0;
+static void set_qwen3(int hd) {
+    g_qwen3 = hd != 0;
+    g_hd = hd ? hd : HD;
     g_qd = H * g_hd;
     g_kvd = HKV * g_hd;
 }
@@ -61,7 +66,7 @@ static void kv_f32(buf_t *b, const char *k, float v) { str(b, k); u32(b, 6); put
 
 typedef struct {
     char name[64];
-    uint32_t type; /* 0 = F32, 2 = Q4_0, 8 = Q8_0, 1 = F16 (unsupported for matrices) */
+    uint32_t type; /* 0 = F32, 2 = Q4_0, 8 = Q8_0, 12 = Q4_K, 14 = Q6_K, 1 = F16 (unsupported for matrices) */
     uint64_t ne0, ne1;
     void *data;
     size_t nbytes;
@@ -107,6 +112,24 @@ static void add_matrix(const char *name, uint32_t type, uint64_t cols, uint64_t 
         }
         t->data = b;
         t->nbytes = nb * sizeof(*b);
+    } else if (type == 12 || type == 14) {
+        /* Random bytes with finite scales; weights up to ~0.5 like the Q4_0 matrices. */
+        size_t blk = type == 12 ? 144 : 210, nsb = cols / 256 * rows;
+        uint8_t *b = malloc(nsb * blk);
+        for (size_t i = 0; i < nsb * blk; i++) b[i] = (uint8_t)rand();
+        for (size_t i = 0; i < nsb; i++) {
+            if (type == 12) {
+                __fp16 d = (__fp16)(0.0002f + 0.0003f * (float)rand() / (float)RAND_MAX);
+                __fp16 dmin = (__fp16)(0.004f * (float)rand() / (float)RAND_MAX);
+                memcpy(b + i * blk, &d, 2);
+                memcpy(b + i * blk + 2, &dmin, 2);
+            } else {
+                __fp16 d = (__fp16)(0.00005f + 0.00005f * (float)rand() / (float)RAND_MAX);
+                memcpy(b + i * blk + 208, &d, 2);
+            }
+        }
+        t->data = b;
+        t->nbytes = nsb * blk;
     } else {
         t->nbytes = cols * rows * 2;
         t->data = calloc(1, t->nbytes);
@@ -127,7 +150,7 @@ static void build_tensors_seed(unsigned seed) {
         add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
         add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
         add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
-        add_matrix(T("attn_output.weight"), 2, (uint64_t)g_qd, D);
+        add_matrix(T("attn_output.weight"), g_kquant ? (l == 0 ? 12 : 14) : 2, (uint64_t)g_qd, D);
         add_matrix(T("ffn_gate.weight"), 2, D, F);
         add_matrix(T("ffn_up.weight"), 2, D, F);
         add_matrix(T("ffn_down.weight"), 8, F, D);
@@ -230,9 +253,53 @@ static const tensor_t *find(const char *name) {
     return NULL;
 }
 
+/*
+ * One 256-weight Q4_K or Q6_K super-block in double, from the GGUF format
+ * description. Q4_K: d, dmin, 12 bytes of 6-bit scales/mins, then 4 x 32
+ * bytes whose low nibbles are weights 64g + l and high nibbles 64g + 32 + l.
+ * Q6_K: ql[128], qh[64], int8 scales[16] (one per 16 weights), d; per
+ * 128-weight half, weight l / 32+l / 64+l / 96+l take the low nibble of ql[l],
+ * the low nibble of ql[32+l], the high nibble of ql[l], the high nibble of
+ * ql[32+l], and qh[l] bits 0-1 / 2-3 / 4-5 / 6-7 as their top 2 bits.
+ */
+static void dequant_k(uint32_t type, const uint8_t *b, double *o) {
+    if (type == 12) {
+        __fp16 dh, mh;
+        memcpy(&dh, b, 2);
+        memcpy(&mh, b + 2, 2);
+        const uint8_t *s = b + 4, *qs = b + 16;
+        for (int j = 0; j < 8; j++) {
+            int sc = j < 4 ? s[j] & 63 : (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4);
+            int m = j < 4 ? s[j + 4] & 63 : (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+            for (int i = 0; i < 32; i++) {
+                int w = 32 * j + i, g = w / 64, byte = qs[32 * g + w % 32];
+                int q = w % 64 < 32 ? byte & 15 : byte >> 4;
+                o[w] = (double)dh * sc * q - (double)mh * m;
+            }
+        }
+    } else {
+        __fp16 dh;
+        memcpy(&dh, b + 208, 2);
+        const uint8_t *ql = b, *qh = b + 128;
+        const int8_t *sc = (const int8_t *)(b + 192);
+        for (int w = 0; w < 256; w++) {
+            int half = w / 128, k = w % 128, l = k % 32, quarter = k / 32;
+            int lowbyte = ql[64 * half + (quarter % 2) * 32 + l];
+            int lo = quarter < 2 ? lowbyte & 15 : lowbyte >> 4;
+            int hi = (qh[32 * half + l] >> (2 * quarter)) & 3;
+            o[w] = (double)dh * sc[w / 16] * ((lo | hi << 4) - 32);
+        }
+    }
+}
+
 /* Dequantized matrix [rows][cols] in double, straight from the block format. */
 static double *dequant(const tensor_t *t) {
     double *w = malloc(sizeof(double) * t->ne0 * t->ne1);
+    if (t->type == 12 || t->type == 14) {
+        size_t blk = t->type == 12 ? 144 : 210;
+        for (size_t i = 0; i < t->ne0 / 256 * t->ne1; i++) dequant_k(t->type, (const uint8_t *)t->data + i * blk, w + i * 256);
+        return w;
+    }
     size_t nb = t->ne0 / 32 * t->ne1;
     for (size_t i = 0; i < nb; i++) {
         double *o = w + i * 32;
@@ -418,6 +485,10 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     float *base[2];
     for (int precise = 0; precise <= 1; precise++) {
         base[precise] = run(precise ? mp : m, ids, N, 4, precise, 0);
+        if (g_kquant && !precise)
+            EXPECT(m->layers[0].wo.type == 12 && m->layers[0].wo.packed && m->layers[1].wo.type == 14 &&
+                       m->layers[1].wo.packed && !mp->layers[0].wo.packed,
+                   "Q4_K / Q6_K attn_output must be repacked by int8 contexts only");
         double e = rel_rms(base[precise], ref, (size_t)N * V);
         /* The precise limit also catches an fp16 KV cache leaking into precise contexts. */
         double limit = precise ? 1e-5 : 5e-2;
@@ -579,11 +650,20 @@ int main(void) {
 
     /* Qwen3: explicit head_dim (query width 128 vs d_model 64), per-head q/k norms, no biases.
      * (check_speculative already freed the previous tensors.) */
-    set_qwen3(1);
+    set_qwen3(HD3);
     build_tensors_seed(77);
     check_model("qwen3", HD3, 0, 1);
     expect_load_error("q_norm stored as f16, not f32",
                       write_model("qwen3", NULL, "blk.0.attn_q_norm.weight", 1, 0, H), "attn_q_norm");
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+
+    /* Qwen3 with K-quant attn_output (Q4_K, Q6_K): repacked int8 path vs reference, batched vs one by one. */
+    set_qwen3(HDK);
+    g_kquant = 1;
+    build_tensors_seed(78);
+    check_model("qwen3", HDK, 0, 1);
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    g_kquant = 0;
     set_qwen3(0);
 
     printf("%d checks, %d failed\n", checks, failures);

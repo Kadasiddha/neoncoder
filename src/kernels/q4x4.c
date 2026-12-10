@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#include "lane_dot.h"
 #include "q4x4.h"
 #include "q8q8.h"
 
@@ -24,20 +25,6 @@ void q4x4_repack(const q4_block_t *src, int rows, int cols, q4x4_block_t *dst, i
             }
         }
 }
-
-/* acc[r] += dot(4 weights of row r in w, the 4 activations in lane p of a). */
-#if defined(__ARM_FEATURE_DOTPROD)
-#define LANE_DOT(acc, w, a, p) vdotq_laneq_s32(acc, w, a, p)
-#else
-static inline int32x4_t lane_dot(int32x4_t acc, int8x16_t w, int8x16_t a, int32x4_t bcast) {
-    (void)a;
-    int8x16_t ab = vreinterpretq_s8_s32(bcast);
-    int32x4_t lo = vpaddlq_s16(vmull_s8(vget_low_s8(w), vget_low_s8(ab)));
-    int32x4_t hi = vpaddlq_s16(vmull_s8(vget_high_s8(w), vget_high_s8(ab)));
-    return vaddq_s32(acc, vpaddq_s32(lo, hi));
-}
-#define LANE_DOT(acc, w, a, p) lane_dot(acc, w, a, vdupq_laneq_s32(vreinterpretq_s32_s8(a), p))
-#endif
 
 /*
  * One group of 4 rows against nt <= TILE_T tokens. Each (row, token) output
