@@ -6,12 +6,11 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 ## Pending
 
 ### Next up
-- [ ] **Repacked Q4_K / Q6_K kernels** (agent working on it, 2026-12-10):
-      Qwen3-4B Q4_K_M vs llama.cpp: generation 21.7 vs 21.3 tok/s (102%),
-      memory 2.53 vs 5.34 GB, load 0.03 vs 2.89 s, accuracy far better
-      (KL 3.2e-04 vs 8.4e-03; top-1 100% vs 98%), but prompt processing
-      38 vs 79 tok/s (48%): K-quants lack the 4-row repacked layout.
-      Publish the 4B row after the fix; then try Qwen3-8B Q4_K_M (5 GB).
+- [ ] **Re-measure Qwen3-4B Q4_K_M on a quiet machine** (repacked Q4_K/Q6_K
+      merged 2026-12-10; stall-free runs: prompt 86 tok/s vs 57 before and
+      llama.cpp's 79). Before the repack: generation 21.7 vs 21.3 tok/s,
+      memory 2.53 vs 5.34 GB, load 0.03 vs 2.89 s, accuracy KL 3.2e-04 vs
+      8.4e-03. Then publish the 4B row and try Qwen3-8B Q4_K_M (5 GB).
 - [ ] **7B long-context benchmark vs llama.cpp** (depth 0 / 2048 / 4096,
       `bench_model ... 0 <depth>` vs `llama-bench -d <depth>`). Needs ~3 GB
       more free RAM than the machine usually has (close browsers, WhatsApp).
