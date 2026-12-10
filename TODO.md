@@ -24,7 +24,6 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
 ### Later / ideas
 - [ ] Thread synchronisation overhead: workers wait ~13% of generation time
       between dispatches (0.5B profile). Fewer dispatches per layer.
-- [ ] Repacked kernel for the Q6_K output layer (profile first).
 - [ ] Prompt processing on Q4_0 (80-96% of llama.cpp): the 4-row x 8-token
       kernel already issues ~3.8 of the M1's 4 vector instructions per cycle,
       so gains must come from fewer instructions per dot product, not tuning.
@@ -32,8 +31,11 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
       partial rotary, LongRoPE; medium), Gemma 4 (sliding + full attention;
       large), Qwen3.5-9B (hybrid linear attention; large). Not feasible on
       this machine: Qwen3.8 / Qwen3-Coder MoE (20 GB+), MiniMax-M3 (427B).
-- [ ] Repacked 4-row kernel for Q4_K/Q5_K (batched speed is ~62% of
-      repacked Q4_0).
+- [ ] Repacked 4-row kernel for Q5_K (Q4_K and Q6_K are done, see below).
+- [ ] Re-measure Qwen3-4B Q4_K_M end to end on a quiet machine (the
+      2026-12-10 run was swapping; runs without paging stalls gave pp512
+      old 56.7-56.8 tok/s, new 86.4-92.6 tok/s, tg128 old 21.4-21.8, new
+      21.1-21.9) and compare with llama.cpp (79 tok/s pp512).
 - [ ] Integration guides: `neoncoder serve` as the local OpenAI-compatible
       backend for n8n, Dify, Continue, Aider.
 - [ ] Linux numbers on real AArch64 hardware (Raspberry Pi 5, Graviton).
@@ -79,6 +81,12 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
   speculative checks 188-217 -> 210-234, decode +~5%. Results unchanged
   (batched == token-by-token bitwise over 1,896 tokens).
 
+- Repacked Q4_K and Q6_K (2026-12-10, src/kernels/qkx4.c): 4-row groups
+  repacked in place at load (same size as the file), 4-row x 1-8-token
+  micro-kernels. 18944x3584, 4 threads, n=8: Q4_K 508 -> 742 GFLOP/s,
+  Q6_K 305 -> 718 (repacked Q4_0: 803); n=4: 475 -> 533, 200 -> 421;
+  n=1 unchanged or better (memory bound). Batched == token-by-token bitwise.
+
 ### Verified results (vs llama.cpp)
 - Generation (tg128): 92-102% of llama.cpp; DeepSeek-Coder Q8_0 is faster
   (102% generation, 113% prompt).
@@ -94,8 +102,8 @@ Comparisons are against llama.cpp b12845 (CPU backend, 4 threads).
   faster than llama.cpp; prompt processing at depth is 6-22% slower.
 
 ### Testing and CI
-- Unit tests: matmul 256, q4q8 509, gguf 94, tokenizer 69, server 108,
-  model 68 checks. ASan + UBSan on all, TSan on the threaded ones.
+- Unit tests: matmul 256, q4q8 1668, gguf 94, tokenizer 69, server 108,
+  model 120 checks. ASan + UBSan on all, TSan on the threaded ones.
 - GitHub Actions: Linux ARM64 (gcc/clang x 3 CPU targets), macOS, sanitizers,
   model checks against independent references, benchmarks. All green as of
   commit 294473c.
