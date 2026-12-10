@@ -9,10 +9,6 @@ A zero-dependency, hand-tuned NEON inference engine for running coding-capable
 LLMs efficiently on AArch64 CPUs, targeting macOS on Apple Silicon and
 AArch64 Linux (Raspberry Pi, ARM servers, AWS Graviton).
 
-**Suggested GitHub topics** (set under repo Settings → Topics once pushed):
-`neon` `arm64` `aarch64` `simd` `llm-inference` `quantization` `c`
-`apple-silicon` `edge-ai` `zero-dependency`
-
 ## Why this exists
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp) already has a mature,
@@ -44,8 +40,9 @@ Measured on a MacBook Air M1 (16 GB); details and raw numbers are in
 | Closeness to exact math (`--precise`) | **~10,000x closer** (KL ~1e-12) | int8/fp16 rounding only (KL ~1e-3 to 1e-4) |
 | DeepSeek-Coder-1.3B (Q8_0) speed | **113% prompt, 102% generation** | 100% |
 | 7B with a 0.5B draft (speculative), 4 prompts | **ahead on 2, even on 1**, 5% behind on 1 | |
-| Code size | **~7,000 lines of C11** | ~615,000 lines (all backends) |
-| Dependencies / build | **none; `make` in ~3 s, 0.2 MB binary** | CMake, C++17; ~20 MB of libraries |
+| Qwen3-4B (Q4_K_M) accuracy, KL vs exact math | **3.2e-04, top-1 100%** | 8.4e-03, top-1 98% |
+| Code size | **~8,300 lines of C11** | ~615,000 lines (all backends) |
+| Dependencies / build | **none; `make` in ~3 s, 0.3 MB binary** | CMake, C++17; ~20 MB of libraries |
 
 - **Half the memory.** neoncoder memory-maps the GGUF file and repacks the
   weights in place, so only one copy of the weights is ever in RAM. On a
@@ -81,9 +78,10 @@ not a toy, so any performance claim here is checkable against public numbers.
 
 ## Status
 
-**v1 — runs Qwen2.5-Coder (0.5B-7B), DeepSeek-Coder and GLM-4-9B end to
-end, measured against llama.cpp.** Kernels, thread pool, GGUF loader, the
-qwen2, llama and glm4 forward passes, tokenizer, CLI and the local API
+**v1 — runs Qwen2.5-Coder (0.5B-7B), Qwen3 (0.6B-4B tested), DeepSeek-Coder
+and GLM-4-9B end to end, measured against llama.cpp.** Kernels, thread pool,
+GGUF loader, the qwen2, qwen3, llama and glm4 forward passes, tokenizer, CLI
+and the local API
 server work and are checked against independent references (see
 [Testing](#testing) and [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp)).
 
@@ -92,8 +90,9 @@ server work and are checked against independent references (see
       (`SDOT`, with a fallback for CPUs without it).
       The GGUF file is memory-mapped; weight blocks are byte-compatible with
       GGUF, so `--precise` reads them straight from the mapping.
-- [x] Repacked int8 kernels (`src/kernels/q4x4.c`): when an int8 context is
-      created, Q4_0 and Q8_0 matrices are repacked in place into a 4-row
+- [x] Repacked int8 kernels (`src/kernels/q4x4.c`, `src/kernels/qkx4.c`):
+      when an int8 context is created, Q4_0, Q8_0, Q4_K and Q6_K matrices are
+      repacked in place into a 4-row
       interleaved layout (same size, written into private copies of the file
       pages, so memory still holds one copy). One lane-broadcast `SDOT` then
       multiplies 4 rows by 4 activations, in 4-row x 8-token tiles: batched
@@ -101,39 +100,43 @@ server work and are checked against independent references (see
       gate/up are computed in one thread-pool dispatch each. A repacked model
       can't also serve `--precise`; load it again for that.
 - [x] Speculative decoding (`src/spec.c`): `--draft small.gguf` lets a smaller
-      model of the same family propose `--draft-n` tokens (default 4) that the
-      target checks in one batch. Greedy only; the output is identical to
-      plain greedy decoding (tested token for token, including context-limit
-      and all-rejected cases).
+      model of the same family propose up to `--draft-n` tokens (default 4)
+      that the target checks in one batch; the draft stops early when it is
+      unsure (`--draft-p`, default 0.7). Greedy only; the output is identical
+      to plain greedy decoding (tested token for token, including
+      context-limit and all-rejected cases).
 - [x] Persistent thread pool (`src/pool.c`): workers spin briefly between
       calls and then sleep; rows are handed out dynamically so slower
       efficiency cores don't hold up the rest.
 - [x] GGUF loader (`src/gguf.c`): bounds-checks every length, count and
       offset, so malformed files fail with a message instead of reading out
       of bounds. `gguf_inspect` prints a file's contents.
-- [x] Forward pass (`src/model.c`) for the qwen2, llama and glm4
+- [x] Forward pass (`src/model.c`) for the qwen2, qwen3, llama and glm4
       architectures: embedding, RMSNorm, attention with RoPE (NEOX or
       adjacent-pair style, full or partial rotation, linear position
-      scaling), grouped-query heads and a KV cache, SwiGLU MLP (separate or
-      fused gate/up), GLM-4's post-attention and post-MLP norms, output
-      projection; batched prompt processing; `--precise` mode keeps fp32
-      activations everywhere.
+      scaling), grouped-query heads and a KV cache (fp16, or fp32 with
+      `--precise`), Qwen3's per-head query/key norms and explicit head size,
+      SwiGLU MLP (separate or fused gate/up), GLM-4's post-attention and
+      post-MLP norms, output projection; batched prompt processing;
+      `--precise` mode keeps fp32 activations everywhere.
 - [x] Tokenizer (`src/tokenizer.c`): byte-level BPE with the Qwen2 (NFC +
       regex split), DeepSeek-Coder (split chain, no normalization) and GLM-4
       (regex split, `ignore_merges`) pre-tokenizers, written from scratch;
       token ids identical to Hugging Face's tokenizer on every comparable
-      test string (6,285 for Qwen, 6,495 for DeepSeek, 6,579 for GLM-4: code,
-      Unicode, chat templates, random text)
+      test string (6,285 for Qwen2.5, 6,663 for Qwen3, 6,495 for DeepSeek,
+      6,579 for GLM-4: code, Unicode, chat templates, random text)
 - [x] Generation loop and CLI: `neoncoder -m model.gguf -p "..."`, greedy or
       temperature / top-k / top-p sampling, `--chat` with each model's own
-      chat format (ChatML for Qwen, DeepSeek's instruction format, GLM-4's
-      `[gMASK]<sop>` format; rendering identical to Hugging Face's
-      `apply_chat_template`)
+      chat format (ChatML for Qwen2.5 and Qwen3, DeepSeek's instruction
+      format, GLM-4's `[gMASK]<sop>` format; rendering identical to Hugging
+      Face's `apply_chat_template`, checked against the model's own Jinja
+      template by `tools/verify/chat_check.py`)
 - [x] Output compared with llama.cpp on the same model and tokens:
       identical next-token choices and matching greedy text (see
       [Against llama.cpp](#against-llamacpp))
 - [x] Speed, memory and accuracy compared with llama.cpp on Qwen2.5-Coder
-      0.5B, 1.5B, 3B and 7B, DeepSeek-Coder-1.3B and GLM-4-9B (see
+      0.5B, 1.5B, 3B and 7B, Qwen3 0.6B, 1.7B and 4B, DeepSeek-Coder-1.3B and
+      GLM-4-9B (see
       [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp))
 - [x] LLaMA architecture (DeepSeek-Coder and other llama-family models with
       the supported tokenizers)
@@ -143,6 +146,8 @@ server work and are checked against independent references (see
       `/v1/completions`, `/v1/models`, streaming), so coding tools that speak
       the OpenAI API (Aider, Continue, OpenAI SDKs, Claude Code via a proxy
       such as FCC) can use neoncoder as a local backend
+- [x] Qwen3 architecture (0.6B-8B) and Q4_K / Q5_K weights (Qwen's
+      recommended Q4_K_M and Q5_K_M files)
 - [ ] Linux performance on real hardware (Raspberry Pi / Graviton)
 
 ## neoncoder vs llama.cpp
@@ -153,7 +158,7 @@ server work and are checked against independent references (see
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/tokens_per_model_dark.svg">
-  <img alt="Bar chart: tokens per second for prompt processing and generation, neoncoder vs llama.cpp, Qwen2.5-Coder 0.5B to 7B" src="docs/images/tokens_per_model_light.svg">
+  <img alt="Bar chart: tokens per second for prompt processing and generation, neoncoder vs llama.cpp, for every model tested" src="docs/images/tokens_per_model_light.svg">
 </picture>
 
 <picture>
@@ -161,8 +166,8 @@ server work and are checked against independent references (see
   <img alt="Line chart: tokens per second versus model size, neoncoder vs llama.cpp" src="docs/images/tokens_vs_size_light.svg">
 </picture>
 
-**Speed, load time and memory** (Qwen's official Q4_0 GGUF files;
-mradermacher's Q8_0 conversion of DeepSeek-Coder-1.3B-Instruct, under the
+**Speed, load time and memory** (Qwen's official Q4_0 GGUF files for
+Qwen2.5-Coder and Q8_0 files for Qwen3; mradermacher's Q8_0 conversion of DeepSeek-Coder-1.3B-Instruct, under the
 DeepSeek license; bartowski's Q4_0 conversion of GLM-4-9B-0414, MIT;
 percentages are neoncoder as a share of llama.cpp):
 
@@ -185,12 +190,17 @@ the same next token at every position, and `--precise` is at KL ~1e-12.
 Qwen3's default-mode error is higher than Qwen2.5's for both engines: it
 comes from the model's activations, not the engine. Greedy text identical to
 llama.cpp: 2 of 5 prompts fully (0.6B), 1 of 5 (1.7B); divergences are at
-near-ties. Qwen3-4B/8B use Q4_K_M files: the Q4_K/Q5_K kernels are in and
-tested, the real-model comparison is still to come.
+near-ties.
 
+**Qwen3-4B (Q4_K_M)**, the first K-quant model tested: neoncoder's default
+mode is far closer to exact math than llama.cpp's (KL 3.2e-04 vs 8.4e-03;
+top-1 100% vs 98%), generation is on par (21.7 vs 21.3 tok/s), memory is
+2.53 vs 5.34 GB and load 0.03 vs 2.89 s. Prompt-processing speed is being
+re-measured after the Q4_K/Q6_K repacking added on 2026-12-10, so it isn't
+in the table yet.
 
-
-**Accuracy** — logits for a 34-token code prompt compared with an exact
+**Accuracy** — logits for a 34-token code prompt (57 tokens for DeepSeek,
+GLM-4 and Qwen3) compared with an exact
 float64 computation of the same quantized model ("error" is relative RMS
 error of the logits, "KL" is KL divergence, "top-1" is how often the most
 likely next token matches exact math); and greedy generation compared token
@@ -204,6 +214,9 @@ by token on 5 prompts (both engines tokenized every prompt identically):
 | Qwen2.5-Coder-7B | 1.1% / 8.7e-05 / 100% | 0.00006% / 9e-13 | 1.6% / 2.2e-04 / 100% | 1.6% / 1.8e-04 | 100% | 3 of 5 prompts fully; 361 of 507 tokens |
 | DeepSeek-Coder-1.3B | 1.7% / 8.5e-05 / 100% | 0.00010% / 4e-13 | 2.4% / 1.0e-04 / 100% | 2.5% / 8.0e-05 | 100% | 4 of 5 prompts fully; 432 of 521 tokens |
 | GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
+| Qwen3-0.6B | 2.6% / 2.7e-03 / 98% | 0.00006% / 3e-13 | 2.5% / 2.7e-03 / 98% | 2.5% / 2.6e-03 | 100% | 2 of 5 prompts fully; 344 of 640 tokens |
+| Qwen3-1.7B | 3.5% / 3.9e-04 / 100% | 0.00010% / 1e-12 | 3.7% / 3.1e-04 / 100% | 3.8% / 2.5e-04 | 100% | 1 of 5 prompts fully; 366 of 640 tokens |
+| Qwen3-4B (Q4_K_M) | 2.7% / 3.2e-04 / 100% | 0.00019% / 2e-12 | 7.1% / 8.4e-03 / 98% | 5.7% / 7.9e-03 | 98% | 0 of 5 prompts fully; 275 of 640 tokens |
 
 
 ### Speculative decoding
@@ -289,7 +302,9 @@ float64 NumPy implementation of the model for the forward pass.
 |---|---|---|
 | Q4_0 matmul, fp32 activations | exact double reference from the format spec, error bound derived from fp32 rounding; odd block counts, extreme values, NaN, 1-1000 rows, 1-8 tokens | 256 checks pass; worst error ~1% of the rounding bound |
 | Thread pool | every worker runs exactly once per call (2000 runs x 7 pool sizes), wake-up after sleeping, create/destroy churn, 256-thread clamp; output bitwise identical for every thread count | pass; no data races under ThreadSanitizer |
-| Q4_0, Q8_0, Q6_K kernels, fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs | 156 checks pass; int8 error vs exact ~0.4% typical, ~1.2% with outliers; fp32 path ~2e-7 |
+| Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K kernels (plain and 4-row repacked), fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs; 1-17 tokens; bitwise identical for every thread count and token by token; K-quant decoding checked bit for bit against `gguf-py` on 50,000 blocks per type | 1,668 checks pass; int8 error vs exact ~0.4% typical, ~1-2% with outliers; fp32 path ~2e-7 |
+| Model forward pass (`test_model`) | tiny synthetic qwen2 / llama / qwen3 models (incl. Q4_K and Q6_K layers) against an independent double-precision implementation; batched vs token by token vs thread counts; speculative decoding equals plain greedy; malformed-file errors | 120 checks pass |
+| Tokenizer (`test_tokenizer`) | ids vs Hugging Face's tokenizer on thousands of strings per model, fuzzed inputs, linear-time scaling on adversarial inputs | 69 checks pass |
 | Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
 | GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |
 | HTTP server and JSON (`test_server`, `tools/serve_smoke.py`) | parser unit tests and 300,000 fuzz rounds; end-to-end: every endpoint, streamed text equals non-streamed equals CLI greedy output, stop sequences, prompt-cache reuse, every error status (400/403/404/405/411/413/415/431), client disconnect mid-stream, clean shutdown; the official `openai` Python client | 108 + 38 checks pass, sanitizers clean, official client works unchanged |
@@ -307,6 +322,9 @@ the published hash, verified, and then deleted to save space.
 | DeepSeek-Coder-1.3B-Instruct Q4_0 (TheBloke, 0.78 GB) | llama | 219 tensors, 22 keys: identical | 15 Q4_0 tensors: fp32 path 1.8e-7, int8 path 1.5% | (older conversion without a tokenizer type; the Q8_0 file below was used for the model) |
 | DeepSeek-Coder-1.3B-Instruct Q8_0 (mradermacher, 1.43 GB) | llama | — | — | precise: 1.0e-6, top-1 100%; int8: 1.7% mean, top-1 100% (70-token code prompt) |
 | GLM-4-9B-0414 Q4_0 (bartowski, 5.48 GB) | glm4 | 523 tensors, 37 keys: identical | 14 tensors (Q4_0, Q4_1, Q6_K): fp32 path 5.6e-7, int8 path 1.3% | precise: 1.0e-6, top-1 100%; int8: 2.1% mean, top-1 100% (57-token code prompt) |
+| Qwen3-0.6B Q8_0 (Qwen, 0.64 GB) | qwen3 | 310 tensors, 28 keys: identical | fp32 path 1.8e-7, int8 path 1.3% | precise: 6.9e-7, top-1 100%; int8: 3.9% mean, top-1 97% (Qwen3's activations; llama.cpp is the same) |
+| Qwen3-1.7B Q8_0 (Qwen, 1.83 GB) | qwen3 | identical | — | precise: 6.5e-7, top-1 100%; int8: 2.0% mean, top-1 97% |
+| Qwen3-4B Q4_K_M (Qwen, 2.50 GB; 216 Q4_K + 37 Q6_K tensors) | qwen3 | identical | — | precise: 1.0e-6, top-1 100%; int8: 1.9% mean, top-1 100% |
 | Inkling 2 Mini IQ2_XXS (Xylolabs, 8.49 GB) | inkling2_loop (MoE, looped) | 744 tensors, 63 keys: identical (53 tensors use types neoncoder doesn't implement; reported as such) | 7 Q8_0/Q6_K tensors: fp32 path 2.8e-7, int8 path 1.7% | not run: architecture and tokenizer rejected with a clear message (v3 work) |
 
 Relative errors are RMS over all outputs; "top-1" is how often our most
@@ -328,7 +346,7 @@ size for the rarely used Q8_1 type.
 ### Against llama.cpp
 
 See [neoncoder vs llama.cpp](#neoncoder-vs-llamacpp) above for speed,
-memory, accuracy and greedy-output comparisons on four model sizes.
+memory, accuracy and greedy-output comparisons on every model listed there.
 
 ### Kernel speed
 
@@ -350,6 +368,11 @@ makes speculative decoding pay off. Each token count from 1 to 8 has its own
 compiled kernel so the accumulators stay in registers; before that, batches
 of 2-7 tokens took up to 40% longer (5 tokens: 1.63 ms).
 
+K-quants on the same 18944 x 3584 shape, 8 tokens, 4 threads: Q4_K 508 ->
+742 GFLOP/s and Q6_K 305 -> 718 GFLOP/s once repacked into 4-row groups
+(repacked Q4_0: 803). Single-token speed is memory-bound and about the same
+for all formats (56-58 GB/s).
+
 ### Known limits found in testing
 
 - **Memory:** the 7B model needs ~4.4 GB of free RAM to stay cached. On a
@@ -361,14 +384,12 @@ of 2-7 tokens took up to 40% longer (5 tokens: 1.63 ms).
 
 ## Roadmap
 
-1. **v1 (Apple Silicon)** — working end-to-end inference for
-   Qwen2.5-Coder-7B-Instruct, quantized to fit 16 GB unified memory, with
-   reproducible benchmarks against llama.cpp on the same hardware. This is
-   the artifact worth sharing publicly. The smaller
-   [Qwen2.5-Coder-1.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct)
-   and [3B](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct) siblings
-   (same architecture and tokenizer) serve as faster bring-up targets while
-   the forward pass is being debugged.
+1. **v1 (Apple Silicon) — done.** End-to-end inference for Qwen2.5-Coder
+   (0.5B-7B), Qwen3 (0.6B-4B tested), DeepSeek-Coder and GLM-4-9B, with
+   reproducible benchmarks against llama.cpp on the same hardware (see
+   [Status](#status)). Next for v1: Qwen3-8B, long-context benchmarks, and
+   more dense architectures that fit 16 GB (Phi-4-mini; Gemma 4 and Qwen3.5
+   need new attention / layer types).
 2. **v2 (Linux)** — same kernels on AArch64 Linux (Raspberry Pi, Graviton),
    with packaging, now that there's something working to port. The 1.5B/3B
    models are the realistic targets for a Raspberry Pi. Other platforms
@@ -378,9 +399,9 @@ of 2-7 tokens took up to 40% longer (5 tokens: 1.63 ms).
 3. **v3 (bigger models)** — once the dense 7B pipeline is solid, move to
    mixture-of-experts models in two steps:
    - [Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
-     (30B total / 3.3B active, Apache 2.0) — a standard MoE that still fits
-     in roughly 16 GB when 4-bit quantized, so expert routing can be built
-     and validated on the same machine as v1.
+     (30B total / 3.3B active, Apache 2.0) — a standard MoE; at 4 bits it is
+     ~17-18 GB, so on a 16 GB machine it needs a 3-bit file or partial
+     offload while expert routing is built and validated.
    - [Inkling 2 Mini](https://huggingface.co/Xylolabs/Inkling-2-Mini-GGUF)
      (26B, MoE + looped-transformer architecture) on bigger machines.
 
@@ -402,10 +423,10 @@ make test            # kernels, thread pool, GGUF loader, tokenizer, server
 make run             # kernel benchmarks
 ```
 
-`./neoncoder` with no arguments lists its options (`-n`, `-t`, `-c`,
-`--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`, `--ids`, `--draft`,
-`--draft-n`); `./neoncoder --version` shows the build (compiler, `SDOT`
-on/off).
+`./neoncoder` with no arguments lists its options (`-f`, `-n`, `-t`, `-c`,
+`--chat`, `--system`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`,
+`--ids`, `--draft`, `--draft-n`, `--draft-p`); `./neoncoder --version` shows
+the build (compiler, `SDOT` on/off).
 
 ### Speculative decoding
 
@@ -459,8 +480,10 @@ Tool calling, `n > 1` and logprobs aren't supported yet and return 400.
 
 Models are not included. Qwen publishes GGUF builds on Hugging Face (no
 account needed), e.g. `qwen2.5-coder-7b-instruct-q4_0.gguf` from
-[Qwen/Qwen2.5-Coder-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF);
-put them under `models/`, which is git-ignored.
+[Qwen/Qwen2.5-Coder-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF)
+or `Qwen3-4B-Q4_K_M.gguf` from
+[Qwen/Qwen3-4B-GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF); put them
+under `models/`, which is git-ignored.
 
 ### Linux (AArch64)
 

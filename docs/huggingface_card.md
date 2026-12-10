@@ -45,8 +45,8 @@ Measured on a MacBook Air M1, 16 GB (details below):
   (generation) of llama.cpp's speed.
 - **Speculative decoding:** with a 0.5B draft the 7B runs 1.7-1.8x faster on
   code, on par with llama.cpp's own (ahead on 2 of 4 prompts).
-- **Tiny and dependency-free:** ~7,000 lines of C11, `make` in ~3 s, a
-  0.2 MB binary, no libraries beyond libc.
+- **Tiny and dependency-free:** ~8,300 lines of C11, `make` in ~3 s, a
+  0.3 MB binary, no libraries beyond libc.
 
 llama.cpp remains the better choice for GPU acceleration, wider model and
 quantization support, and the fastest prompt processing on Q4_0 models.
@@ -82,11 +82,17 @@ the same next token at every position, and `--precise` is at KL ~1e-12.
 Qwen3's default-mode error is higher than Qwen2.5's for both engines: it
 comes from the model's activations, not the engine. Greedy text identical to
 llama.cpp: 2 of 5 prompts fully (0.6B), 1 of 5 (1.7B); divergences are at
-near-ties. Qwen3-4B/8B use Q4_K_M files: the Q4_K/Q5_K kernels are in and
-tested, the real-model comparison is still to come.
+near-ties.
+
+**Qwen3-4B (Q4_K_M):** neoncoder's default mode is far closer to exact math
+than llama.cpp's (KL 3.2e-04 vs 8.4e-03; top-1 100% vs 98%), generation is
+on par (21.7 vs 21.3 tok/s), memory is 2.53 vs 5.34 GB and load 0.03 vs
+2.89 s. Prompt-processing speed is being re-measured after new Q4_K/Q6_K
+kernels, so it isn't in the table yet.
 
 
-**Accuracy** (logits for a 34-token code prompt vs an exact float64
+**Accuracy** (logits for a 34-token code prompt, 57 for DeepSeek, GLM-4 and
+Qwen3, vs an exact float64
 computation of the same quantized model; greedy text compared token by token
 on 5 prompts):
 
@@ -98,6 +104,9 @@ on 5 prompts):
 | Qwen2.5-Coder-7B | 1.1% / 8.7e-05 / 100% | 0.00006% / 9e-13 | 1.6% / 2.2e-04 / 100% | 1.6% / 1.8e-04 | 100% | 3 of 5 prompts fully; 361 of 507 tokens |
 | DeepSeek-Coder-1.3B | 1.7% / 8.5e-05 / 100% | 0.00010% / 4e-13 | 2.4% / 1.0e-04 / 100% | 2.5% / 8.0e-05 | 100% | 4 of 5 prompts fully; 432 of 521 tokens |
 | GLM-4-9B-0414 | 2.1% / 8.5e-05 / 100% | 0.00010% / 2e-13 | 2.8% / 1.2e-04 / 100% | 2.8% / 1.6e-04 | 100% | 3 of 5 prompts fully; 413 of 552 tokens |
+| Qwen3-0.6B | 2.6% / 2.7e-03 / 98% | 0.00006% / 3e-13 | 2.5% / 2.7e-03 / 98% | 2.5% / 2.6e-03 | 100% | 2 of 5 prompts fully; 344 of 640 tokens |
+| Qwen3-1.7B | 3.5% / 3.9e-04 / 100% | 0.00010% / 1e-12 | 3.7% / 3.1e-04 / 100% | 3.8% / 2.5e-04 | 100% | 1 of 5 prompts fully; 366 of 640 tokens |
+| Qwen3-4B (Q4_K_M) | 2.7% / 3.2e-04 / 100% | 0.00019% / 2e-12 | 7.1% / 8.4e-03 / 98% | 5.7% / 7.9e-03 | 98% | 0 of 5 prompts fully; 275 of 640 tokens |
 
 
 - Generation speed is 92-103% of llama.cpp; prompt processing is
