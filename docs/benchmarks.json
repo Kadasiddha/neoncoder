@@ -655,6 +655,115 @@
    ]
   },
   {
+   "name": "Qwen3-4B (Q4_K_M)",
+   "params_b": 4.0,
+   "file": "model.gguf",
+   "file_gb": 2.497280256,
+   "threads": 4,
+   "neoncoder": {
+    "pp": 38.34,
+    "tg": 21.71,
+    "pp_rounds": [
+     19.98,
+     38.3,
+     38.34
+    ],
+    "tg_rounds": [
+     13.88,
+     21.71,
+     20.91
+    ],
+    "load_s": 0.03,
+    "peak_rss_gb": 2.526543872
+   },
+   "llamacpp": {
+    "pp": 79.416859,
+    "tg": 21.34021,
+    "pp_rounds": [
+     79.416859,
+     73.591832,
+     70.536339
+    ],
+    "tg_rounds": [
+     21.34021,
+     21.131966,
+     20.894819
+    ],
+    "load_s": 2.889,
+    "peak_rss_gb": 5.338005504
+   },
+   "accuracy": {
+    "neoncoder_int8": {
+     "rel_rms": 0.026683784208561382,
+     "kl_mean": 0.0003152795890242394,
+     "kl_max": 0.006732033146326992,
+     "top1_vs_exact": 1.0
+    },
+    "neoncoder_precise": {
+     "rel_rms": 1.8841858250128044e-06,
+     "kl_mean": 2.131882285306181e-12,
+     "kl_max": 5.891717620797778e-11,
+     "top1_vs_exact": 1.0
+    },
+    "llamacpp_default": {
+     "rel_rms": 0.07092606786154167,
+     "kl_mean": 0.008351588283395448,
+     "kl_max": 0.44966013334086696,
+     "top1_vs_exact": 0.9824561403508771
+    },
+    "llamacpp_exact": {
+     "rel_rms": 0.05733408116352269,
+     "kl_mean": 0.007944468289902591,
+     "kl_max": 0.43272675519627096,
+     "top1_vs_exact": 0.9824561403508771
+    },
+    "top1_neoncoder_vs_llamacpp": 0.9824561403508771,
+    "positions": 57
+   },
+   "greedy": [
+    {
+     "prompt": "completion: def fibonacci(n):",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 50,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a C function that reverses a string in place.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 28,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Explain what a mutex is in two sentences.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 60,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a Python function to check if a number is prime.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 93,
+     "identical": false
+    },
+    {
+     "prompt": "chat: Write a bash one-liner that counts lines in all .py files.",
+     "same_prompt_tokens": true,
+     "llamacpp_tokens": 128,
+     "neoncoder_tokens": 128,
+     "identical_prefix": 44,
+     "identical": false
+    }
+   ]
+  },
+  {
    "name": "Qwen2.5-Coder-7B",
    "params_b": 7.62,
    "file": "model.gguf",
