@@ -1,0 +1,42 @@
+name: Bug report
+description: Something crashes, fails to load, or gives wrong output
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command and full output
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `./neoncoder --version`
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine and OS
+      placeholder: e.g. MacBook Air M1 16 GB, macOS 27.2 / Raspberry Pi 5, Debian 13
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: Hugging Face repository and file name (e.g. Qwen/Qwen2.5-Coder-7B-Instruct-GGUF, qwen2.5-coder-7b-instruct-q4_0.gguf)
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: "`make test` output, `tools/verify/run.sh` output, or what you already tried."

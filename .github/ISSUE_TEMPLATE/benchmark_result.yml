@@ -1,0 +1,37 @@
+name: Benchmark result
+description: Share neoncoder (and llama.cpp) numbers from your machine
+labels: ["benchmark"]
+body:
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      placeholder: e.g. Mac mini M4 Pro 24 GB, macOS 27.2, on power / Graviton3 c7g.2xlarge, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: e.g. Qwen/Qwen3-4B-GGUF, Qwen3-4B-Q4_K_M.gguf
+    validations:
+      required: true
+  - type: textarea
+    id: neoncoder
+    attributes:
+      label: neoncoder
+      description: "`./bench_model MODEL <threads> 3 512 128` output and `./neoncoder --version`"
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: llamacpp
+    attributes:
+      label: llama.cpp (optional, same file and threads)
+      description: "`llama-bench -m MODEL -t <threads> -p 512 -n 128` output and the llama.cpp build number"
+      render: shell
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything that might affect the numbers (other apps running, battery, thermal throttling).

@@ -384,6 +384,9 @@ for all formats (56-58 GB/s).
 
 ## Roadmap
 
+The short version is in [ROADMAP.md](ROADMAP.md); the detail and history
+follow.
+
 1. **v1 (Apple Silicon) — done.** End-to-end inference for Qwen2.5-Coder
    (0.5B-7B), Qwen3 (0.6B-4B tested), DeepSeek-Coder and GLM-4-9B, with
    reproducible benchmarks against llama.cpp on the same hardware (see
@@ -495,6 +498,15 @@ exists. If the compiler can't detect the CPU, set it explicitly, e.g.
 `make ARCH=-march=armv8.2-a+dotprod` (Graviton2+, Raspberry Pi 5) or
 `make ARCH=-mcpu=cortex-a72` (Raspberry Pi 4, no `SDOT`). `make test` prints
 which integer kernel was built.
+
+## Contributing
+
+Contributions are welcome: benchmarks from your machine, new models,
+kernels, tests and docs. Start with [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md)
+(17 concrete tasks, easy to advanced) and [CONTRIBUTING.md](CONTRIBUTING.md)
+(setup, how to verify a change, project rules). The plan is in
+[ROADMAP.md](ROADMAP.md). Please follow the [code of conduct](CODE_OF_CONDUCT.md),
+and report security problems privately ([SECURITY.md](SECURITY.md)).
 
 ## License
 

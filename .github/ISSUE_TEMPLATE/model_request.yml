@@ -1,0 +1,28 @@
+name: Model support request
+description: Ask for a model, architecture or weight format neoncoder doesn't run yet
+labels: ["model-support"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Hugging Face link to the model and to its GGUF files
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: What neoncoder says
+      description: The error from `./neoncoder -m file.gguf -p hi`, or the output of `./gguf_inspect file.gguf`
+      render: shell
+  - type: textarea
+    id: why
+    attributes:
+      label: Why this model
+      description: What you'd use it for, and whether it fits in 8-16 GB at the quantization you want.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Helping out
+      options:
+        - label: I'd like to work on this myself (see CONTRIBUTING.md)
