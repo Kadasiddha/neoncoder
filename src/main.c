@@ -12,7 +12,7 @@
 #include "spec.h"
 #include "tokenizer.h"
 
-#define NEONCODER_VERSION "1.0.0"
+#define NEONCODER_VERSION "1.1.0"
 
 static double now_sec(void) {
     struct timespec ts;
