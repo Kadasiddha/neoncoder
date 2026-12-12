@@ -427,7 +427,7 @@ make run             # kernel benchmarks
 ```
 
 `./neoncoder` with no arguments lists its options (`-f`, `-n`, `-t`, `-c`,
-`--chat`, `--system`, `--no-think`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`,
+`--chat`, `--system`, `--no-think`, `--repl`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`,
 `--ids`, `--draft`, `--draft-n`, `--draft-p`); `./neoncoder --version` shows
 the build (compiler, `SDOT` on/off).
 
