@@ -43,8 +43,30 @@ static double rng_uniform(nc_sampler_t *s) {
 }
 
 static int cand_desc(const void *a, const void *b) {
-    float x = ((const cand_t *)a)->p, y = ((const cand_t *)b)->p;
-    return (x < y) - (x > y);
+    const cand_t *ca = a, *cb = b;
+    int cmp = (ca->p < cb->p) - (ca->p > cb->p);
+    if (cmp) return cmp;
+    if (ca->p == cb->p) return (ca->id > cb->id) - (ca->id < cb->id);
+    return 0;
+}
+
+static inline int cand_less(cand_t a, cand_t b) {
+    return a.p < b.p || (a.p == b.p && a.id > b.id);
+}
+
+static void heap_sift_down(cand_t *h, int k, int idx) {
+    cand_t v = h[idx];
+    for (;;) {
+        int left = 2 * idx + 1;
+        if (left >= k) break;
+        int smallest = left;
+        int right = left + 1;
+        if (right < k && cand_less(h[right], h[left])) smallest = right;
+        if (!cand_less(h[smallest], v)) break;
+        h[idx] = h[smallest];
+        idx = smallest;
+    }
+    h[idx] = v;
 }
 
 int32_t nc_sample(nc_sampler_t *s, const float *logits, float temp, int top_k, float top_p) {
@@ -54,29 +76,27 @@ int32_t nc_sample(nc_sampler_t *s, const float *logits, float temp, int top_k, f
         if (logits[i] > logits[best]) best = i;
     if (temp <= 0.0f) return best;
 
-    /* Keep the top_k logits (partial selection is enough), then softmax and nucleus-cut. */
+    /* Keep the top_k logits with a size-k min-heap (or all logits directly), then softmax and nucleus-cut. */
     cand_t *cand = s->cand;
     int k = top_k > 0 && top_k < n_vocab ? top_k : n_vocab;
-    int n = 0;
-    for (int i = 0; i < n_vocab; i++) {
-        if (n < k) {
-            cand[n++] = (cand_t){logits[i], i};
-            if (n == k) qsort(cand, (size_t)n, sizeof(cand_t), cand_desc);
-        } else if (logits[i] > cand[k - 1].p) {
-            int j = k - 1;
-            while (j > 0 && cand[j - 1].p < logits[i]) {
-                cand[j] = cand[j - 1];
-                j--;
+    if (k == n_vocab) {
+        for (int i = 0; i < n_vocab; i++) cand[i] = (cand_t){logits[i], i};
+    } else {
+        for (int i = 0; i < k; i++) cand[i] = (cand_t){logits[i], i};
+        for (int i = k / 2 - 1; i >= 0; i--) heap_sift_down(cand, k, i);
+        for (int i = k; i < n_vocab; i++) {
+            if (logits[i] > cand[0].p) {
+                cand[0] = (cand_t){logits[i], i};
+                heap_sift_down(cand, k, 0);
             }
-            cand[j] = (cand_t){logits[i], i};
         }
     }
-    if (n < k) qsort(cand, (size_t)n, sizeof(cand_t), cand_desc);
+    qsort(cand, (size_t)k, sizeof(cand_t), cand_desc);
     double sum = 0.0, mx = cand[0].p;
-    for (int i = 0; i < n; i++) sum += (cand[i].p = (float)exp((cand[i].p - mx) / temp));
+    for (int i = 0; i < k; i++) sum += (cand[i].p = (float)exp((cand[i].p - mx) / temp));
     double cum = 0.0;
-    int keep = n;
-    for (int i = 0; i < n; i++) {
+    int keep = k;
+    for (int i = 0; i < k; i++) {
         cum += cand[i].p / sum;
         if (cum >= top_p) {
             keep = i + 1;

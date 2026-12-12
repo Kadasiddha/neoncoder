@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,6 +6,7 @@
 #include "../src/chat.h"
 #include "../src/http.h"
 #include "../src/json.h"
+#include "../src/sample.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -331,6 +333,168 @@ static void check_chat(void) {
     }
 }
 
+static void check_sample(void) {
+    /* Greedy (temp <= 0) returns argmax, including negative/extreme/tied logits. */
+    {
+        float logits[] = {-1e30f, -50.0f, -3.5f, -3.5f, -100.0f};
+        nc_sampler_t *s = nc_sampler_create(5);
+        EXPECT(s != NULL, "sampler create");
+        EXPECT(nc_sample(s, logits, 0.0f, 3, 0.9f) == 2, "greedy negative tie picks first max");
+        EXPECT(nc_sample(s, logits, -1.0f, 1, 0.1f) == 2, "negative temp is greedy");
+        float ext[] = {-1e30f, 1e30f, 0.0f, 1e30f - 1.0f};
+        nc_sampler_t *s4 = nc_sampler_create(4);
+        EXPECT(nc_sample(s4, ext, 0.0f, 2, 0.5f) == 1, "greedy extreme logits");
+        nc_sampler_free(s);
+        nc_sampler_free(s4);
+    }
+
+    /* Single-token vocab (n_vocab == 1) works across temp/top_k/top_p. */
+    {
+        float one[] = {-42.0f};
+        nc_sampler_t *s = nc_sampler_create(1);
+        EXPECT(nc_sample(s, one, 0.0f, 1, 0.5f) == 0, "n_vocab=1 greedy");
+        EXPECT(nc_sample(s, one, 1.0f, 1, 0.5f) == 0, "n_vocab=1 top_k=1");
+        EXPECT(nc_sample(s, one, 1.0f, 0, 0.9f) == 0, "n_vocab=1 top_k=0");
+        nc_sampler_free(s);
+    }
+
+    /* top_k = 1 with temp > 0 always returns argmax regardless of seed or top_p. */
+    {
+        float logits[] = {-10.0f, 2.0f, 2.5f, 2.49f, 100.0f, 99.9f, -100.0f};
+        nc_sampler_t *s = nc_sampler_create(7);
+        int ok = 1;
+        uint64_t seeds[] = {0, 1, 42, 123456789ull, 0xdeadbeefcafebabeull};
+        for (size_t i = 0; i < sizeof(seeds) / sizeof(*seeds); i++) {
+            nc_sampler_seed(s, seeds[i]);
+            for (int r = 0; r < 20; r++) {
+                if (nc_sample(s, logits, 1.5f, 1, 0.9f) != 4) ok = 0;
+                if (nc_sample(s, logits, 0.8f, 1, 0.1f) != 4) ok = 0;
+            }
+        }
+        EXPECT(ok, "top_k=1 always returns argmax");
+        nc_sampler_free(s);
+    }
+
+    /* top_k restricts sampled tokens to the exact top-k set (unsorted, negative, extreme, large V). */
+    {
+        enum { V = 1000, K = 40 };
+        float logits[V];
+        for (int i = 0; i < V; i++) {
+            /* Deterministic pseudo-shuffled negative/extreme background logits <= -50. */
+            logits[i] = (i % 7 == 0) ? -1e30f : -50.0f - (float)((i * 37) % 100);
+        }
+        /* Place exact top-K values at scattered positions across [0..V-1], including < K and near V-1. */
+        int top_idx[K];
+        int in_top[V];
+        memset(in_top, 0, sizeof(in_top));
+        for (int r = 0; r < K; r++) {
+            int idx = (r * 251 + 13) % V;
+            while (in_top[idx]) idx = (idx + 1) % V;
+            top_idx[r] = idx;
+            in_top[idx] = 1;
+            /* Negative but close together so every top-K token gets non-trivial probability. */
+            logits[idx] = -2.0f - 0.01f * (float)r;
+        }
+
+        nc_sampler_t *s = nc_sampler_create(V);
+        nc_sampler_seed(s, 777);
+        int seen[V];
+        memset(seen, 0, sizeof(seen));
+        int outside = 0;
+        for (int draw = 0; draw < 4000; draw++) {
+            int32_t tok = nc_sample(s, logits, 1.0f, K, 1.0f);
+            if (tok < 0 || tok >= V || !in_top[tok]) outside++;
+            else seen[tok]++;
+        }
+        int distinct_hit = 0;
+        for (int r = 0; r < K; r++) distinct_hit += seen[top_idx[r]] > 0;
+        EXPECT(outside == 0, "top_k=%d sampled outside top-k (%d times)", K, outside);
+        EXPECT(distinct_hit == K, "top_k=%d hit %d/%d top tokens", K, distinct_hit, K);
+
+        /* With top_k=0 and top_k=V+50 (k == n_vocab fast path), non-top-40 near-ties become reachable. */
+        logits[998] = -2.0f;
+        logits[999] = -2.0f;
+        int hit_extra_0 = 0, hit_extra_big = 0;
+        for (int draw = 0; draw < 600; draw++) {
+            int32_t t0 = nc_sample(s, logits, 1.0f, 0, 1.0f);
+            if (t0 == 998 || t0 == 999) hit_extra_0++;
+            int32_t tb = nc_sample(s, logits, 1.0f, V + 50, 1.0f);
+            if (tb == 998 || tb == 999) hit_extra_big++;
+        }
+        EXPECT(hit_extra_0 > 0 && hit_extra_big > 0, "top_k<=0 and top_k>=V include full vocab");
+        nc_sampler_free(s);
+    }
+
+    /* Small-k heap edge cases: ascending, descending, ties at boundary, k=2,3,4. */
+    {
+        float asc[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        float desc[] = {8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
+        float ties[] = {5.0f, 5.0f, 5.0f, 6.0f, 5.0f, 7.0f, 5.0f, 4.0f};
+        nc_sampler_t *s = nc_sampler_create(8);
+        nc_sampler_seed(s, 99);
+        int bad_asc = 0, bad_desc = 0, bad_ties = 0;
+        for (int d = 0; d < 200; d++) {
+            if (nc_sample(s, asc, 1.0f, 3, 1.0f) < 5) bad_asc++;
+            if (nc_sample(s, desc, 1.0f, 3, 1.0f) > 2) bad_desc++;
+            int32_t t = nc_sample(s, ties, 1.0f, 3, 1.0f);
+            if (ties[t] < 5.0f) bad_ties++;
+        }
+        EXPECT(bad_asc == 0 && bad_desc == 0 && bad_ties == 0,
+               "small-k heap edge cases (asc=%d desc=%d ties=%d)", bad_asc, bad_desc, bad_ties);
+        nc_sampler_free(s);
+    }
+
+    /* top_p restricts to the nucleus. */
+    {
+        /* Exact weights 6 : 3 : 1 at temp=1.0 -> probs 0.6, 0.3, 0.1; token 3 has ~0 weight. */
+        float logits[] = {logf(3.0f), -100.0f, logf(6.0f), logf(1.0f)};
+        nc_sampler_t *s = nc_sampler_create(4);
+        nc_sampler_seed(s, 31415);
+
+        int only_max = 1;
+        for (int d = 0; d < 200; d++)
+            if (nc_sample(s, logits, 1.0f, 0, 0.5f) != 2) only_max = 0;
+        EXPECT(only_max, "top_p=0.5 keeps only top token (prob 0.6)");
+
+        int seen[4] = {0};
+        for (int d = 0; d < 500; d++) seen[nc_sample(s, logits, 1.0f, 4, 0.85f)]++;
+        EXPECT(seen[2] > 0 && seen[0] > 0 && seen[3] == 0 && seen[1] == 0,
+               "top_p=0.85 keeps exact nucleus {2,0} (got %d,%d,%d,%d)", seen[0], seen[1], seen[2], seen[3]);
+
+        memset(seen, 0, sizeof(seen));
+        for (int d = 0; d < 500; d++) seen[nc_sample(s, logits, 1.0f, 4, 1.0f)]++;
+        EXPECT(seen[2] > 0 && seen[0] > 0 && seen[3] > 0 && seen[1] == 0,
+               "top_p=1.0 hits all 3 active tokens");
+        nc_sampler_free(s);
+    }
+
+    /* nc_sampler_seed is reproducible (including seed=0 fallback). */
+    {
+        float logits[16];
+        for (int i = 0; i < 16; i++) logits[i] = (float)(i % 5) * 0.2f;
+        nc_sampler_t *a = nc_sampler_create(16);
+        nc_sampler_t *b = nc_sampler_create(16);
+        uint64_t seeds[] = {0, 1, 42, 0x123456789abcdef0ull};
+        int match = 1;
+        for (size_t si = 0; si < sizeof(seeds) / sizeof(*seeds); si++) {
+            nc_sampler_seed(a, seeds[si]);
+            nc_sampler_seed(b, seeds[si]);
+            for (int r = 0; r < 100; r++) {
+                if (nc_sample(a, logits, 0.9f, 8, 0.95f) != nc_sample(b, logits, 0.9f, 8, 0.95f)) match = 0;
+            }
+        }
+        nc_sampler_seed(a, 100);
+        nc_sampler_seed(b, 200);
+        int diff = 0;
+        for (int r = 0; r < 50; r++) {
+            if (nc_sample(a, logits, 0.9f, 8, 0.95f) != nc_sample(b, logits, 0.9f, 8, 0.95f)) diff++;
+        }
+        EXPECT(match && diff > 0, "nc_sampler_seed reproducibility");
+        nc_sampler_free(a);
+        nc_sampler_free(b);
+    }
+}
+
 int main(int argc, char **argv) {
     check_json_valid();
     check_json_invalid();
@@ -338,6 +502,7 @@ int main(int argc, char **argv) {
     check_utf8_prefix();
     check_http();
     check_chat();
+    check_sample();
     fuzz(argc > 1 ? atoi(argv[1]) : 30000);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
