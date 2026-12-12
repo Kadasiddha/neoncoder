@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,10 +73,20 @@ static char *read_file(const char *path, size_t *len) {
     while (buf && (r = fread(buf + n, 1, cap - n, f)) > 0) {
         n += r;
         if (n == cap) {
-            char *nb = realloc(buf, cap *= 2);
+            if (cap > SIZE_MAX / 2) {
+                free(buf);
+                buf = NULL;
+                break;
+            }
+            cap *= 2;
+            char *nb = realloc(buf, cap);
             if (!nb) { free(buf); buf = NULL; }
             else buf = nb;
         }
+    }
+    if (buf && ferror(f)) {
+        free(buf);
+        buf = NULL;
     }
     fclose(f);
     if (buf) *len = n;
@@ -159,41 +170,54 @@ int main(int argc, char **argv) {
 
     size_t prompt_len = 0;
     char *prompt_buf = NULL;
+    int rc = 1;
+    nc_model_t *m = NULL;
+    tok_t *tok = NULL;
+    nc_ctx_t *ctx = NULL;
+    nc_sampler_t *sampler = NULL;
+    sb_t chat_text = {0};
+    int32_t *ids = NULL;
+    nc_model_t *dm = NULL;
+    nc_ctx_t *dctx = NULL;
+
     if (prompt_file) {
         prompt_buf = read_file(prompt_file, &prompt_len);
         if (!prompt_buf) {
             fprintf(stderr, "error: cannot read %s\n", prompt_file);
-            return 1;
+            goto cleanup;
         }
     } else {
         prompt_len = strlen(prompt);
         prompt_buf = malloc(prompt_len + 1);
+        if (!prompt_buf) {
+            fprintf(stderr, "error: out of memory\n");
+            goto cleanup;
+        }
         memcpy(prompt_buf, prompt, prompt_len + 1);
     }
 
     char err[512];
     double t_load = now_sec();
-    nc_model_t *m = nc_model_load(model_path, err, sizeof(err));
+    m = nc_model_load(model_path, err, sizeof(err));
     if (!m) {
         fprintf(stderr, "error: %s\n", err);
-        return 1;
+        goto cleanup;
     }
-    tok_t *tok = tok_load(m->gguf, err, sizeof(err));
+    tok = tok_load(m->gguf, err, sizeof(err));
     if (!tok) {
         fprintf(stderr, "error: tokenizer: %s\n", err);
-        return 1;
+        goto cleanup;
     }
-    nc_ctx_t *ctx = nc_ctx_create(m, n_ctx, n_threads, precise, err, sizeof(err));
-    nc_sampler_t *sampler = nc_sampler_create(m->n_vocab);
+    ctx = nc_ctx_create(m, n_ctx, n_threads, precise, err, sizeof(err));
+    sampler = nc_sampler_create(m->n_vocab);
     if (!ctx || !sampler) {
         fprintf(stderr, "error: %s\n", ctx ? "out of memory" : err);
-        return 1;
+        goto cleanup;
     }
     nc_sampler_seed(sampler, seed);
     t_load = now_sec() - t_load;
 
     /* Chat prompts use the model's own format, which includes its BOS token as text; special tokens are parsed. */
-    sb_t chat_text = {0};
     char *text = prompt_buf;
     size_t text_len = prompt_len;
     size_t bos = 0;
@@ -205,7 +229,7 @@ int main(int argc, char **argv) {
         chat_render(chat_format(m->gguf), msgs, nm, &chat_text);
         if (chat_text.oom) {
             fprintf(stderr, "error: out of memory\n");
-            return 1;
+            goto cleanup;
         }
         text = chat_text.p;
         text_len = chat_text.len;
@@ -213,17 +237,30 @@ int main(int argc, char **argv) {
         bos = tok_add_bos(tok) ? 1 : 0;
     }
     size_t n_text = tok_encode(tok, text, text_len, chat, NULL, 0);
-    size_t n_prompt = n_text == SIZE_MAX ? SIZE_MAX : n_text + bos;
-    int32_t *ids = n_prompt == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n_prompt + (size_t)n_predict + 1));
-    if (!ids || tok_encode(tok, text, text_len, chat, ids + bos, n_text) != n_text) {
+    if (n_text == SIZE_MAX || n_text > SIZE_MAX - bos) {
         fprintf(stderr, "error: tokenization failed\n");
-        return 1;
+        goto cleanup;
+    }
+    size_t n_prompt = n_text + bos;
+    size_t max_ids = SIZE_MAX / sizeof(int32_t);
+    if ((size_t)n_predict > max_ids - 1 || n_prompt > max_ids - 1 - (size_t)n_predict) {
+        fprintf(stderr, "error: out of memory\n");
+        goto cleanup;
+    }
+    ids = malloc(sizeof(int32_t) * (n_prompt + (size_t)n_predict + 1));
+    if (!ids) {
+        fprintf(stderr, "error: out of memory\n");
+        goto cleanup;
+    }
+    if (tok_encode(tok, text, text_len, chat, ids + bos, n_text) != n_text) {
+        fprintf(stderr, "error: tokenization failed\n");
+        goto cleanup;
     }
     if (bos) ids[0] = tok_bos(tok);
-    if (n_prompt == 0 || n_prompt + (size_t)n_predict > (size_t)n_ctx) {
+    if (n_prompt == 0 || n_prompt > (size_t)n_ctx || (size_t)n_predict > (size_t)n_ctx - n_prompt) {
         fprintf(stderr, "error: prompt is %zu tokens; with -n %d it must fit in -c %d\n", n_prompt,
                 n_predict, n_ctx);
-        return 1;
+        goto cleanup;
     }
 
     int32_t stop[8];
@@ -239,31 +276,29 @@ int main(int argc, char **argv) {
      * the target's first decode step runs right after its own prompt (loading
      * in between stalled that step by most of a second).
      */
-    nc_model_t *dm = NULL;
-    nc_ctx_t *dctx = NULL;
     if (draft_path && temp > 0.0f) {
         fprintf(stderr, "warning: --draft needs greedy decoding (--temp 0); generating without it\n");
     } else if (draft_path) {
         dm = nc_model_load(draft_path, err, sizeof(err));
         if (!dm) {
             fprintf(stderr, "error: draft: %s\n", err);
-            return 1;
+            goto cleanup;
         }
         if (!same_vocab(m, dm)) {
             fprintf(stderr, "error: the draft model's vocabulary differs from the target's\n");
-            return 1;
+            goto cleanup;
         }
         dctx = nc_ctx_create(dm, n_ctx, n_threads, precise, err, sizeof(err));
         if (!dctx || nc_eval(dctx, ids, (int)n_prompt, 0)) {
             fprintf(stderr, "error: draft: %s\n", dctx ? "evaluation failed" : err);
-            return 1;
+            goto cleanup;
         }
     }
 
     double t0 = now_sec();
     if (nc_eval(ctx, ids, (int)n_prompt, 0)) {
         fprintf(stderr, "error: evaluation failed\n");
-        return 1;
+        goto cleanup;
     }
     double t_prompt = now_sec() - t0;
 
@@ -275,7 +310,7 @@ int main(int argc, char **argv) {
         n_gen = nc_spec_generate(ctx, dctx, draft_n, draft_p, n_predict, stop, n_stop, emit_token, &out, &spec);
         if (n_gen < 0) {
             fprintf(stderr, "\nerror: evaluation failed\n");
-            return 1;
+            goto cleanup;
         }
     } else {
         for (; n_gen < n_predict; n_gen++) {
@@ -290,7 +325,7 @@ int main(int argc, char **argv) {
             }
             if (nc_eval(ctx, &id, 1, 0)) {
                 fprintf(stderr, "\nerror: evaluation failed\n");
-                return 1;
+                goto cleanup;
             }
         }
     }
@@ -303,6 +338,9 @@ int main(int argc, char **argv) {
     if (dctx)
         fprintf(stderr, "[draft: %d rounds, %d of %d proposed tokens accepted (%.0f%%)]\n", spec.rounds,
                 spec.accepted, spec.proposed, spec.proposed ? 100.0 * spec.accepted / spec.proposed : 0.0);
+    rc = 0;
+
+cleanup:
     nc_ctx_free(dctx);
     nc_model_free(dm);
 
@@ -313,5 +351,5 @@ int main(int argc, char **argv) {
     nc_ctx_free(ctx);
     tok_free(tok);
     nc_model_free(m);
-    return 0;
+    return rc;
 }
