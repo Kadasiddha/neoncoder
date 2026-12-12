@@ -23,37 +23,61 @@ size_t q4kx4_bytes(int rows, int cols) {
     return sizeof(q4kx4_block_t) * (size_t)(rows / 4) * (size_t)(cols / QK_WEIGHTS);
 }
 
+size_t q5kx4_bytes(int rows, int cols) {
+    return sizeof(q5kx4_block_t) * (size_t)(rows / 4) * (size_t)(cols / QK_WEIGHTS);
+}
+
 size_t q6kx4_bytes(int rows, int cols) {
     return sizeof(q6kx4_block_t) * (size_t)(rows / 4) * (size_t)(cols / Q6K_WEIGHTS);
 }
 
 /* ---- repacking ---------------------------------------------------------- */
 
-void q4kx4_repack(const q4k_block_t *src, int rows, int cols, q4kx4_block_t *dst, int r0, int r1) {
-    (void)rows;
+ALWAYS_INLINE void qk_repack(const void *src, int cols, void *dst, int r0, int r1, int five) {
     int nsb = cols / QK_WEIGHTS;
     for (int g = r0 / 4; g < r1 / 4; g++)
         for (int b = 0; b < nsb; b++) {
-            q4kx4_block_t *o = &dst[(size_t)g * nsb + b];
-            memset(o->lo, 0, sizeof(o->lo));
-            memset(o->hi, 0, sizeof(o->hi));
+            q4kx4_block_t *o4 = five ? NULL : (q4kx4_block_t *)dst + (size_t)g * nsb + b;
+            q5kx4_block_t *o5 = five ? (q5kx4_block_t *)dst + (size_t)g * nsb + b : NULL;
+            uint8_t *lo = five ? o5->lo : o4->lo;
+            uint8_t *hi = five ? o5->hi : o4->hi;
+            uint8_t *oqs = five ? o5->qs : o4->qs;
+            __fp16 *od = five ? o5->d : o4->d;
+            __fp16 *odmin = five ? o5->dmin : o4->dmin;
+            memset(lo, 0, 32);
+            memset(hi, 0, 16);
             for (int r = 0; r < 4; r++) {
-                const q4k_block_t *s = &src[(size_t)(4 * g + r) * nsb + b];
+                size_t si = (size_t)(4 * g + r) * nsb + b;
+                const q4k_block_t *s4 = five ? NULL : (const q4k_block_t *)src + si;
+                const q5k_block_t *s5 = five ? (const q5k_block_t *)src + si : NULL;
                 uint8_t sc[8], m[8];
-                qk_unpack_scales(s->scales, sc, m);
-                o->d[r] = s->d;
-                o->dmin[r] = s->dmin;
+                qk_unpack_scales(five ? s5->scales : s4->scales, sc, m);
+                od[r] = five ? s5->d : s4->d;
+                odmin[r] = five ? s5->dmin : s4->dmin;
                 for (int j = 0; j < 8; j++)
                     for (int kind = 0; kind < 2; kind++) {
                         int k = 2 * kind + j / 4, i = 4 * (j % 4) + r;
                         uint8_t v = kind ? m[j] : sc[j];
-                        o->lo[16 * (k / 2) + i] |= (uint8_t)((v & 15) << (4 * (k % 2)));
-                        o->hi[i] |= (uint8_t)((v >> 4) << (2 * k));
+                        lo[16 * (k / 2) + i] |= (uint8_t)((v & 15) << (4 * (k % 2)));
+                        hi[i] |= (uint8_t)((v >> 4) << (2 * k));
                     }
+                if (five)
+                    for (int v = 0; v < 8; v++) memcpy(o5->qh + 16 * v + 4 * r, s5->qh + 4 * v, 4);
+                const uint8_t *sqs = five ? s5->qs : s4->qs;
                 for (int p = 0; p < 4; p++)
-                    for (int v = 0; v < 8; v++) memcpy(o->qs + 128 * p + 16 * v + 4 * r, s->qs + 32 * p + 4 * v, 4);
+                    for (int v = 0; v < 8; v++) memcpy(oqs + 128 * p + 16 * v + 4 * r, sqs + 32 * p + 4 * v, 4);
             }
         }
+}
+
+void q4kx4_repack(const q4k_block_t *src, int rows, int cols, q4kx4_block_t *dst, int r0, int r1) {
+    (void)rows;
+    qk_repack(src, cols, dst, r0, r1, 0);
+}
+
+void q5kx4_repack(const q5k_block_t *src, int rows, int cols, q5kx4_block_t *dst, int r0, int r1) {
+    (void)rows;
+    qk_repack(src, cols, dst, r0, r1, 1);
 }
 
 /* The 6-bit values 0..63 of one Q6_K super-block in natural order. */
@@ -114,15 +138,16 @@ void q8_block_sums(const q8_block_t *xq, size_t nblocks, float *out) {
  * d * sc_j and dmin * m_j of the 4 rows (one vector per sub-block j). Both
  * products are exact in fp32 (11-bit significand times a 6-bit integer).
  */
-ALWAYS_INLINE void q4k_consts(const q4kx4_block_t *blk, float32x4_t dsc[8], float32x4_t dm[8]) {
+ALWAYS_INLINE void qk_consts(const __fp16 d_in[4], const __fp16 dmin_in[4], const uint8_t lo[32],
+                             const uint8_t hi[16], float32x4_t dsc[8], float32x4_t dm[8]) {
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
-    uint8x16_t l0 = vld1q_u8(blk->lo), l1 = vld1q_u8(blk->lo + 16), h = vld1q_u8(blk->hi);
+    uint8x16_t l0 = vld1q_u8(lo), l1 = vld1q_u8(lo + 16), h = vld1q_u8(hi);
     uint8x16_t v[4];
     v[0] = vorrq_u8(vandq_u8(l0, m4), vandq_u8(vshlq_n_u8(h, 4), m30));
     v[1] = vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(vshlq_n_u8(h, 2), m30));
     v[2] = vorrq_u8(vandq_u8(l1, m4), vandq_u8(h, m30));
     v[3] = vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(vshrq_n_u8(h, 2), m30));
-    float32x4_t d = vcvt_f32_f16(vld1_f16(blk->d)), dmin = vcvt_f32_f16(vld1_f16(blk->dmin));
+    float32x4_t d = vcvt_f32_f16(vld1_f16(d_in)), dmin = vcvt_f32_f16(vld1_f16(dmin_in));
     for (int k = 0; k < 4; k++) {
         uint16x8_t a = vmovl_u8(vget_low_u8(v[k])), b = vmovl_u8(vget_high_u8(v[k]));
         float32x4_t *o = k < 2 ? dsc + 4 * k : dm + 4 * (k - 2);
@@ -169,25 +194,37 @@ ALWAYS_INLINE void dot16x2(const int8x16_t w[8], const q8_block_t *a, int32x4_t 
  * - (dmin * m_j) * a.scale * sum(a), lanes = the 4 rows. Every (row, token)
  * output goes through the same operations whatever nt is.
  */
-ALWAYS_INLINE void q4k_micro(const void *wgv, int nsb, const q8_block_t *x, const float *xsum, int nt, float *y,
-                             int rows) {
-    const q4kx4_block_t *wg = wgv;
+ALWAYS_INLINE void qk_micro(const void *wgv, int nsb, const q8_block_t *x, const float *xsum, int nt, float *y,
+                            int rows, int five) {
+    const q4kx4_block_t *wg4 = five ? NULL : wgv;
+    const q5kx4_block_t *wg5 = five ? wgv : NULL;
     size_t nb32 = (size_t)nsb * 8;
-    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), b4 = vdupq_n_u8(0x10);
     float32x4_t acc[TILE_T];
     for (int t = 0; t < nt; t++) acc[t] = vdupq_n_f32(0.0f);
     for (int b = 0; b < nsb; b++) {
-        const q4kx4_block_t *blk = wg + b;
-        for (int i = 0; i < (int)sizeof(*blk); i += 128) __builtin_prefetch((const char *)(blk + PF_AHEAD) + i);
+        const q4kx4_block_t *b4k = five ? NULL : wg4 + b;
+        const q5kx4_block_t *b5k = five ? wg5 + b : NULL;
+        const char *pf = five ? (const char *)(b5k + PF_AHEAD) : (const char *)(b4k + PF_AHEAD);
+        int blksz = five ? (int)sizeof(*b5k) : (int)sizeof(*b4k);
+        for (int i = 0; i < blksz; i += 128) __builtin_prefetch(pf + i);
         float32x4_t dsc[8], dm[8];
-        q4k_consts(blk, dsc, dm);
+        if (five) qk_consts(b5k->d, b5k->dmin, b5k->lo, b5k->hi, dsc, dm);
+        else qk_consts(b4k->d, b4k->dmin, b4k->lo, b4k->hi, dsc, dm);
+        const uint8_t *qs_base = five ? b5k->qs : b4k->qs;
         for (int j = 0; j < 8; j++) {
             /* Sub-block 2p uses the low nibbles of quarter p, sub-block 2p + 1 the high ones. */
-            const uint8_t *qs = blk->qs + 128 * (j / 2);
+            const uint8_t *qs = qs_base + 128 * (j / 2);
+            int8x16_t sh = five ? vdupq_n_s8((int8_t)(4 - j)) : vdupq_n_s8(0);
             int8x16_t w[8];
             for (int v = 0; v < 8; v++) {
                 uint8x16_t raw = vld1q_u8(qs + 16 * v);
-                w[v] = vreinterpretq_s8_u8(j % 2 ? vshrq_n_u8(raw, 4) : vandq_u8(raw, m4));
+                uint8x16_t nib = j % 2 ? vshrq_n_u8(raw, 4) : vandq_u8(raw, m4);
+                if (five) {
+                    uint8x16_t qh = vld1q_u8(b5k->qh + 16 * v);
+                    nib = vorrq_u8(nib, vandq_u8(vshlq_u8(qh, sh), b4));
+                }
+                w[v] = vreinterpretq_s8_u8(nib);
             }
             for (int t = 0; t < nt; t++) {
                 size_t ai = (size_t)t * nb32 + 8 * (size_t)b + j;
@@ -267,12 +304,15 @@ ALWAYS_INLINE void q6k_micro(const void *wgv, int nsb, const q8_block_t *x, cons
  */
 typedef void (*micro_fn)(const void *, int, const q8_block_t *, const float *, float *, int);
 
-#define MICRO(NT)                                                                                          \
+#define MICRO(NT)                                                                                           \
     static void q4k_##NT(const void *wg, int nsb, const q8_block_t *x, const float *xs, float *y, int rows) { \
-        q4k_micro(wg, nsb, x, xs, NT, y, rows);                                                            \
-    }                                                                                                      \
+        qk_micro(wg, nsb, x, xs, NT, y, rows, 0);                                                           \
+    }                                                                                                       \
+    static void q5k_##NT(const void *wg, int nsb, const q8_block_t *x, const float *xs, float *y, int rows) { \
+        qk_micro(wg, nsb, x, xs, NT, y, rows, 1);                                                           \
+    }                                                                                                       \
     static void q6k_##NT(const void *wg, int nsb, const q8_block_t *x, const float *xs, float *y, int rows) { \
-        q6k_micro(wg, nsb, x, xs, NT, y, rows);                                                            \
+        q6k_micro(wg, nsb, x, xs, NT, y, rows);                                                             \
     }
 MICRO(1)
 MICRO(2)
@@ -285,6 +325,7 @@ MICRO(8)
 #undef MICRO
 
 static const micro_fn micro_q4k[TILE_T + 1] = {0, q4k_1, q4k_2, q4k_3, q4k_4, q4k_5, q4k_6, q4k_7, q4k_8};
+static const micro_fn micro_q5k[TILE_T + 1] = {0, q5k_1, q5k_2, q5k_3, q5k_4, q5k_5, q5k_6, q5k_7, q5k_8};
 static const micro_fn micro_q6k[TILE_T + 1] = {0, q6k_1, q6k_2, q6k_3, q6k_4, q6k_5, q6k_6, q6k_7, q6k_8};
 _Static_assert(TILE_T == 8, "one micro-kernel per token count up to TILE_T");
 
@@ -342,6 +383,11 @@ static void run_multi(const micro_fn *micro, size_t block_bytes, int nmat, const
 void q4kx4q8_matmul_multi(int nmat, const q4kx4_block_t *const *w, const int *rows, int cols,
                           const q8_block_t *xq, const float *xsum, int n, float *const *y, q4_pool_t *pool) {
     run_multi(micro_q4k, sizeof(q4kx4_block_t), nmat, (const void *const *)w, rows, cols, xq, xsum, n, y, pool);
+}
+
+void q5kx4q8_matmul_multi(int nmat, const q5kx4_block_t *const *w, const int *rows, int cols,
+                          const q8_block_t *xq, const float *xsum, int n, float *const *y, q4_pool_t *pool) {
+    run_multi(micro_q5k, sizeof(q5kx4_block_t), nmat, (const void *const *)w, rows, cols, xq, xsum, n, y, pool);
 }
 
 void q6kx4q8_matmul_multi(int nmat, const q6kx4_block_t *const *w, const int *rows, int cols,

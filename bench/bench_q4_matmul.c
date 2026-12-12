@@ -109,9 +109,9 @@ static int sweep(int threads) {
  * run in turn within each round so machine noise hits them alike; prints the
  * median over rounds.
  */
-enum { KQ_Q4_0, KQ_Q4_0X4, KQ_Q4_K, KQ_Q4_KX4, KQ_Q5_K, KQ_Q6_K, KQ_Q6_KX4, KQ_COUNT };
-static const char *kq_name[KQ_COUNT] = {"Q4_0", "Q4_0 repacked", "Q4_K", "Q4_K repacked", "Q5_K", "Q6_K",
-                                        "Q6_K repacked"};
+enum { KQ_Q4_0, KQ_Q4_0X4, KQ_Q4_K, KQ_Q4_KX4, KQ_Q5_K, KQ_Q5_KX4, KQ_Q6_K, KQ_Q6_KX4, KQ_COUNT };
+static const char *kq_name[KQ_COUNT] = {"Q4_0", "Q4_0 repacked", "Q4_K", "Q4_K repacked",
+                                        "Q5_K", "Q5_K repacked", "Q6_K", "Q6_K repacked"};
 
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -127,12 +127,13 @@ static int kquant(int rounds) {
     q5k_block_t *wk5 = malloc(sizeof(q5k_block_t) * nk);
     q6k_block_t *wk6 = malloc(sizeof(q6k_block_t) * nk);
     q4kx4_block_t *wk4x = malloc(q4kx4_bytes(ROWS, COLS));
+    q5kx4_block_t *wk5x = malloc(q5kx4_bytes(ROWS, COLS));
     q6kx4_block_t *wk6x = malloc(q6kx4_bytes(ROWS, COLS));
     float *xs = malloc(sizeof(float) * 8 * (size_t)nb);
     float *x = malloc(sizeof(float) * 8 * COLS), *y = malloc(sizeof(float) * 8 * ROWS);
     q8_block_t *xq = malloc(sizeof(q8_block_t) * 8 * (size_t)nb);
     double *t = malloc(sizeof(double) * KQ_COUNT * (size_t)rounds);
-    if (!w4 || !wx || !wk4 || !wk5 || !wk6 || !wk4x || !wk6x || !xs || !x || !y || !xq || !t) {
+    if (!w4 || !wx || !wk4 || !wk5 || !wk6 || !wk4x || !wk5x || !wk6x || !xs || !x || !y || !xq || !t) {
         fprintf(stderr, "allocation failed\n");
         return 1;
     }
@@ -150,13 +151,15 @@ static int kquant(int rounds) {
     }
     q4x4_repack(w4, ROWS, COLS, wx, 0, ROWS);
     q4kx4_repack(wk4, ROWS, COLS, wk4x, 0, ROWS);
+    q5kx4_repack(wk5, ROWS, COLS, wk5x, 0, ROWS);
     q6kx4_repack(wk6, ROWS, COLS, wk6x, 0, ROWS);
     const q4kx4_block_t *pk4 = wk4x;
+    const q5kx4_block_t *pk5 = wk5x;
     const q6kx4_block_t *pk6 = wk6x;
     int rows1 = ROWS;
     for (int i = 0; i < 8 * COLS; i++) x[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
     double bytes[KQ_COUNT] = {(double)lens[0], (double)lens[0], (double)lens[1], (double)lens[1],
-                              (double)lens[2], (double)lens[3], (double)lens[3]};
+                              (double)lens[2], (double)lens[2], (double)lens[3], (double)lens[3]};
     q4_pool_t *pool = q4_pool_create(4);
     printf("shape %d x %d, int8 activations, 4 threads, median of %d alternating rounds\n", ROWS, COLS, rounds);
     printf("%-14s %3s %10s %8s %9s %10s\n", "format", "n", "us", "GB/s", "GFLOP/s", "weights");
@@ -177,6 +180,10 @@ static int kquant(int rounds) {
                         break;
                     case KQ_Q6_KX4: q6kx4q8_matmul_multi(1, &pk6, &rows1, COLS, xq, n, &y, pool); break;
                     case KQ_Q5_K: q5k8_matmul_neon(wk5, ROWS, COLS, xq, n, y, pool); break;
+                    case KQ_Q5_KX4:
+                        q8_block_sums(xq, (size_t)n * nb, xs);
+                        q5kx4q8_matmul_multi(1, &pk5, &rows1, COLS, xq, xs, n, &y, pool);
+                        break;
                     default: q6k8_matmul_neon(wk6, ROWS, COLS, xq, n, y, pool); break;
                     }
                 }
@@ -190,7 +197,7 @@ static int kquant(int rounds) {
         }
     }
     q4_pool_destroy(pool);
-    free(w4); free(wx); free(wk4); free(wk5); free(wk6); free(wk4x); free(wk6x); free(xs);
+    free(w4); free(wx); free(wk4); free(wk5); free(wk6); free(wk4x); free(wk5x); free(wk6x); free(xs);
     free(x); free(y); free(xq); free(t);
     return 0;
 }

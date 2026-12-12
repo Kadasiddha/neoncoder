@@ -580,33 +580,46 @@ static void check_qk(int five, int rows, int cols, int n, acts_t mode, q4_pool_t
     int single_same = !memcmp(y8n, y8p, sizeof(float) * ny);
 
     /*
-     * Repacked Q4_K (4-row groups; other row counts stay unpacked in the model):
-     * repacked in two halves, run batched on every pool and token by token.
+     * Repacked Q4_K / Q5_K (4-row groups; other row counts stay unpacked in the
+     * model): repacked in two halves, run batched on every pool and token by token.
      */
-    int packed = !five && rows % 4 == 0, packed_same = 1;
+    int packed = rows % 4 == 0, packed_same = 1;
     float *y8x = malloc(sizeof(float) * ny), *y8xt = malloc(sizeof(float) * ny);
     if (packed) {
-        q4kx4_block_t *pk = malloc(q4kx4_bytes(rows, cols));
+        size_t pbytes = five ? q5kx4_bytes(rows, cols) : q4kx4_bytes(rows, cols);
+        void *pk = malloc(pbytes);
         float *xs = malloc(sizeof(float) * (size_t)n * n32);
-        q4kx4_repack((const q4k_block_t *)w, rows, cols, pk, 0, rows / 2 / 4 * 4);
-        q4kx4_repack((const q4k_block_t *)w, rows, cols, pk, rows / 2 / 4 * 4, rows);
+        int mid = rows / 2 / 4 * 4;
+        if (five) {
+            q5kx4_repack((const q5k_block_t *)w, rows, cols, pk, 0, mid);
+            q5kx4_repack((const q5k_block_t *)w, rows, cols, pk, mid, rows);
+        } else {
+            q4kx4_repack((const q4k_block_t *)w, rows, cols, pk, 0, mid);
+            q4kx4_repack((const q4k_block_t *)w, rows, cols, pk, mid, rows);
+        }
         q8_block_sums(xq, (size_t)n * n32, xs);
-        const q4kx4_block_t *pw = pk;
-        q4kx4q8_matmul_multi(1, &pw, &rows, cols, xq, xs, n, &y8x, NULL);
+        const q4kx4_block_t *pw4 = pk;
+        const q5kx4_block_t *pw5 = pk;
+        if (five) q5kx4q8_matmul_multi(1, &pw5, &rows, cols, xq, xs, n, &y8x, NULL);
+        else q4kx4q8_matmul_multi(1, &pw4, &rows, cols, xq, xs, n, &y8x, NULL);
         for (int k = 0; k < 4; k++) {
-            q4kx4q8_matmul_multi(1, &pw, &rows, cols, xq, xs, n, &y8xt, pools[k]);
+            if (five) q5kx4q8_matmul_multi(1, &pw5, &rows, cols, xq, xs, n, &y8xt, pools[k]);
+            else q4kx4q8_matmul_multi(1, &pw4, &rows, cols, xq, xs, n, &y8xt, pools[k]);
             packed_same &= !memcmp(y8x, y8xt, sizeof(float) * ny);
         }
         for (int t = 0; t < n; t++) {
             float *yt = y8xt + (size_t)t * rows;
-            q4kx4q8_matmul_multi(1, &pw, &rows, cols, xq + (size_t)t * n32, xs + (size_t)t * n32, 1, &yt, pools[2]);
+            if (five)
+                q5kx4q8_matmul_multi(1, &pw5, &rows, cols, xq + (size_t)t * n32, xs + (size_t)t * n32, 1, &yt, pools[2]);
+            else
+                q4kx4q8_matmul_multi(1, &pw4, &rows, cols, xq + (size_t)t * n32, xs + (size_t)t * n32, 1, &yt, pools[2]);
         }
         packed_same &= !memcmp(y8x, y8xt, sizeof(float) * ny);
         free(pk);
         free(xs);
     }
 
-    int out8 = 0, outf = 0, outx = 0;
+    int out8 = 0, outf = 0, outx = 0, outxs = 0;
     double se8 = 0, sef = 0, ss = 0, sex = 0;
     for (int t = 0; t < n; t++)
         for (int r = 0; r < rows; r++) {
@@ -650,15 +663,20 @@ static void check_qk(int five, int rows, int cols, int n, acts_t mode, q4_pool_t
             ss += exact * exact;
             if (packed) {
                 outx += fabs(y8x[i] - exact) > b8;
+                outxs += fabs(y8x[i] - y8s[i]) > 4.0 * cols * FLT_EPSILON * (abs_wx + abs_x8) + 1e-30;
                 sex += (y8x[i] - exact) * (y8x[i] - exact);
             }
         }
     if (packed) {
-        EXPECT(outx == 0, "Q4_K repacked %dx%d n=%d %s: %d outputs outside budget", rows, cols, n, acts_name[mode], outx);
-        EXPECT(packed_same, "Q4_K repacked %dx%d n=%d: pools / token-by-token not bitwise equal", rows, cols, n);
-        printf("%5dx%-5d n=%d %-8s  Q4_K repacked, rel RMS error vs exact: int8 path %.2e\n", rows, cols, n,
-               acts_name[mode], sqrt(sex / ss));
-        if (ny >= 64) EXPECT(sqrt(sex / ss) < (mode == ACTS_OUTLIERS ? 3e-2 : 1e-2), "Q4_K repacked: RMS error too high");
+        EXPECT(outx == 0, "%s repacked %dx%d n=%d %s: %d outputs outside budget", name, rows, cols, n,
+               acts_name[mode], outx);
+        EXPECT(outxs == 0, "%s repacked %dx%d n=%d %s: %d outputs differ from scalar beyond fp32 rounding", name,
+               rows, cols, n, acts_name[mode], outxs);
+        EXPECT(packed_same, "%s repacked %dx%d n=%d: pools / token-by-token not bitwise equal", name, rows, cols, n);
+        printf("%5dx%-5d n=%d %-8s  %s repacked, rel RMS error vs exact: int8 path %.2e\n", rows, cols, n,
+               acts_name[mode], name, sqrt(sex / ss));
+        if (ny >= 64)
+            EXPECT(sqrt(sex / ss) < (mode == ACTS_OUTLIERS ? 3e-2 : 1e-2), "%s repacked: RMS error too high", name);
     }
     free(y8x);
     free(y8xt);
@@ -812,9 +830,10 @@ int main(void) {
     for (int five = 0; five <= 1; five++)
         for (int n = 2; n <= 13; n++)
             if (n != 3 && n != 8) check_qk(five, 19, 768, n, ACTS_OUTLIERS, qkpools);
-    /* Repacked Q4_K around the 8-token tile width. */
-    for (int n = 2; n <= 17; n++)
-        if (n != 3 && n != 8) check_qk(0, 20, 768, n, ACTS_OUTLIERS, qkpools);
+    /* Repacked Q4_K and Q5_K around the 8-token tile width. */
+    for (int five = 0; five <= 1; five++)
+        for (int n = 2; n <= 17; n++)
+            if (n != 3 && n != 8) check_qk(five, 20, 768, n, ACTS_OUTLIERS, qkpools);
     for (int k = 0; k < 4; k++) q4_pool_destroy(qkpools[k]);
 
     q4_pool_destroy(pool8);
