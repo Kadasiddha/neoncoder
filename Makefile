@@ -46,8 +46,8 @@ test_model: $(KERNELS) $(HEADERS) tests/test_model.c src/spec.c src/spec.h
 test_server: src/json.c src/http.c src/chat.c src/gguf.c src/tokenizer.c src/json.h src/http.h src/chat.h src/gguf.h src/tokenizer.h tests/test_server.c
 	$(CC) $(CFLAGS) -o $@ src/json.c src/http.c src/chat.c src/gguf.c src/tokenizer.c tests/test_server.c $(LDFLAGS)
 
-gguf_inspect: $(KERNELS) $(HEADERS) tools/gguf_inspect.c
-	$(CC) $(CFLAGS) -o $@ $(KERNELS) tools/gguf_inspect.c $(LDFLAGS)
+gguf_inspect: $(KERNELS) $(HEADERS) src/chat.c src/chat.h src/json.c src/json.h tools/gguf_inspect.c
+	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/chat.c src/json.c tools/gguf_inspect.c $(LDFLAGS)
 
 test: test_matmul test_q4q8 test_gguf test_tokenizer test_server test_model
 	./test_matmul

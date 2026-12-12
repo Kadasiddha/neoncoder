@@ -422,7 +422,7 @@ make                 # builds neoncoder, tests, benchmarks and tools
 make test            # kernels, thread pool, GGUF loader, tokenizer, server
 ./neoncoder -m models/qwen2.5-coder-0.5b-q4_0/model.gguf -p "def fibonacci(n):"
 ./neoncoder -m model.gguf --chat -p "Write a C function that reverses a string"
-./gguf_inspect model.gguf [--tensors]   # metadata, tensor types and sizes
+./gguf_inspect model.gguf [--tensors] [--summary]   # metadata, tensor types, summary and support check
 make run             # kernel benchmarks
 ```
 
