@@ -57,13 +57,22 @@ cases_path, out_path = os.path.join(work, "chat_cases.json"), os.path.join(work,
 json.dump([c for _, c in CASES], open(cases_path, "w"))
 subprocess.run([dump, model, cases_path, out_path], check=True)
 ours = json.load(open(out_path, encoding="utf-8"))
-fails = 0
-for (label, msgs), got in zip(CASES, ours["rendered"]):
-    want = tmpl.render(messages=msgs, add_generation_prompt=True, tools=None, documents=None, **special)
-    ok = got == want
-    fails += not ok
-    print(f"  {'ok' if ok else 'MISMATCH'}  {label}")
-    if not ok:
-        print(f"    template: {want!r}\n    ours:     {got!r}")
-print(f"chat template (format {ours['format']}): {len(CASES) - fails}/{len(CASES)} conversations identical")
+def check_pass(rendered, suffix="", **kwargs):
+    bad = 0
+    for (label, msgs), got in zip(CASES, rendered):
+        want = tmpl.render(messages=msgs, add_generation_prompt=True, tools=None, documents=None, **special, **kwargs)
+        ok = got == want
+        bad += not ok
+        print(f"  {'ok' if ok else 'MISMATCH'}  {label}{suffix}")
+        if not ok:
+            print(f"    template: {want!r}\n    ours:     {got!r}")
+    return bad
+
+
+fails = check_pass(ours["rendered"])
+total = len(CASES)
+if "rendered_no_think" in ours:
+    fails += check_pass(ours["rendered_no_think"], " (no-think)", enable_thinking=False)
+    total += len(CASES)
+print(f"chat template (format {ours['format']}): {total - fails}/{total} conversations identical")
 sys.exit(1 if fails else 0)

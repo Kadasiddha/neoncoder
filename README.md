@@ -307,7 +307,7 @@ float64 NumPy implementation of the model for the forward pass.
 | Tokenizer (`test_tokenizer`) | ids vs Hugging Face's tokenizer on thousands of strings per model, fuzzed inputs, linear-time scaling on adversarial inputs, concurrent `tok_load` under ThreadSanitizer | 105 checks pass |
 | Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
 | GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |
-| HTTP server and JSON (`test_server`, `tools/serve_smoke.py`) | parser unit tests and 300,000 fuzz rounds; end-to-end: every endpoint, streamed text equals non-streamed equals CLI greedy output, stop sequences, longest-common-prefix prompt-cache reuse, every error status (400/403/404/405/411/413/415/431), client disconnect mid-stream, clean shutdown; the official `openai` Python client | 108 + 44 checks pass, sanitizers clean, official client works unchanged |
+| HTTP server and JSON (`test_server`, `tools/serve_smoke.py`) | parser unit tests, chat formatting (`--no-think`), and 300,000 fuzz rounds; end-to-end: every endpoint, streamed text equals non-streamed equals CLI greedy output, stop sequences, longest-common-prefix prompt-cache reuse, every error status (400/403/404/405/411/413/415/431), client disconnect mid-stream, clean shutdown; the official `openai` Python client | 118 + 44 checks pass, sanitizers clean, official client works unchanged |
 | Sanitizers and platforms | AddressSanitizer, UBSan, ThreadSanitizer across unit tests and CLI; macOS (Apple Clang 21) and AArch64 Linux (GCC 11, Clang 14), with and without `SDOT` | all clean |
 
 ### Real model files
@@ -427,7 +427,7 @@ make run             # kernel benchmarks
 ```
 
 `./neoncoder` with no arguments lists its options (`-f`, `-n`, `-t`, `-c`,
-`--chat`, `--system`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`,
+`--chat`, `--system`, `--no-think`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--precise`,
 `--ids`, `--draft`, `--draft-n`, `--draft-p`); `./neoncoder --version` shows
 the build (compiler, `SDOT` on/off).
 
@@ -476,7 +476,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 ```
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1`
-(the API key is ignored). Requests are served one at a time. It binds to
+(the API key is ignored). Requests are served one at a time. Qwen3 thinking
+can be disabled by default with `--no-think` or per request via
+`enable_thinking` / `chat_template_kwargs.enable_thinking`. It binds to
 127.0.0.1 by default and rejects requests whose `Host` isn't local, so a web
 page can't talk to it; only use `--host 0.0.0.0` on a trusted network.
 Tool calling, `n > 1` and logprobs aren't supported yet and return 400.

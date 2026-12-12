@@ -40,7 +40,7 @@ static void print_version(void) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf -p prompt [options]\n"
-            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise]\n"
+            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise] [--no-think]\n"
             "       %s --version\n"
             "  -m PATH      GGUF model (qwen2, llama or glm4 architecture)\n"
             "  -p TEXT      prompt (use -f to read it from a file)\n"
@@ -49,6 +49,7 @@ static void usage(const char *argv0) {
             "  -t N         threads (default: performance cores, or all cores)\n"
             "  -c N         context size (default 4096)\n"
             "  --chat       wrap the prompt in the model's chat format\n"
+            "  --no-think   skip Qwen3's <think> block (with --chat)\n"
             "  --system T   system message for --chat (default: the model's own)\n"
             "  --temp X     temperature; 0 = greedy (default 0)\n"
             "  --top-k N    sample from the N most likely tokens (default 40)\n"
@@ -132,7 +133,7 @@ int main(int argc, char **argv) {
     int draft_n = 4;
     float draft_p = 0.7f;
     const char *system_msg = NULL;
-    int n_predict = 256, n_threads = 0, n_ctx = 4096, chat = 0, precise = 0, print_ids = 0;
+    int n_predict = 256, n_threads = 0, n_ctx = 4096, chat = 0, no_think = 0, precise = 0, print_ids = 0;
     int top_k = 40;
     float temp = 0.0f, top_p = 0.95f;
     unsigned long long seed = 42;
@@ -147,6 +148,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-t") && more) n_threads = atoi(argv[++i]);
         else if (!strcmp(a, "-c") && more) n_ctx = atoi(argv[++i]);
         else if (!strcmp(a, "--chat")) chat = 1;
+        else if (!strcmp(a, "--no-think")) no_think = 1;
         else if (!strcmp(a, "--system") && more) system_msg = argv[++i];
         else if (!strcmp(a, "--temp") && more) temp = (float)atof(argv[++i]);
         else if (!strcmp(a, "--top-k") && more) top_k = atoi(argv[++i]);
@@ -226,7 +228,7 @@ int main(int argc, char **argv) {
         int nm = 0;
         if (system_msg) msgs[nm++] = (chat_msg_t){"system", system_msg, strlen(system_msg)};
         msgs[nm++] = (chat_msg_t){"user", prompt_buf, prompt_len};
-        chat_render(chat_format(m->gguf), msgs, nm, &chat_text);
+        chat_render_opts(chat_format(m->gguf), msgs, nm, no_think, &chat_text);
         if (chat_text.oom) {
             fprintf(stderr, "error: out of memory\n");
             goto cleanup;

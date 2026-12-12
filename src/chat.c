@@ -47,10 +47,12 @@ static void rstrip_nl(const char **p, size_t *n) {
  * Qwen3's template: no default system message. An assistant turn whose text
  * holds "</think>" is split into reasoning and answer; turns before the last
  * user query keep only the answer, later ones (and a final one) are written
- * with a <think> block. The generation prompt is the template's default
- * (enable_thinking unset: no empty think block, so the model may think).
+ * with a <think> block. When no_think is zero, the generation prompt is the
+ * template's default (enable_thinking unset: no empty think block, so the model
+ * may think); otherwise it appends "<think>\n\n</think>\n\n" to match
+ * enable_thinking=False.
  */
-static void render_qwen3(const chat_msg_t *msgs, int n, sb_t *out) {
+static void render_qwen3(const chat_msg_t *msgs, int n, int no_think, sb_t *out) {
     int last_query = n - 1;
     for (int i = n - 1; i >= 0; i--)
         if (is_role(&msgs[i], "user") && !(has(&msgs[i], "<tool_response>") && has(&msgs[i], "</tool_response>"))) {
@@ -93,11 +95,12 @@ static void render_qwen3(const chat_msg_t *msgs, int n, sb_t *out) {
         sb_puts(out, "<|im_end|>\n");
     }
     sb_puts(out, "<|im_start|>assistant\n");
+    if (no_think) sb_puts(out, "<think>\n\n</think>\n\n");
 }
 
-void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
+void chat_render_opts(chat_format_t f, const chat_msg_t *msgs, int n, int no_think, sb_t *out) {
     if (f == CHAT_QWEN3) {
-        render_qwen3(msgs, n, out);
+        render_qwen3(msgs, n, no_think, out);
         return;
     }
     if (f == CHAT_GLM4) {
@@ -147,6 +150,10 @@ void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
     }
     if (n == 0) sb_puts(out, "<|im_start|>system\n" QWEN_SYSTEM "<|im_end|>\n");
     sb_puts(out, "<|im_start|>assistant\n");
+}
+
+void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
+    chat_render_opts(f, msgs, n, 0, out);
 }
 
 int chat_stop_ids(const tok_t *t, int32_t *out, int max) {

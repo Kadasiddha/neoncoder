@@ -43,8 +43,8 @@ neoncoder: $(KERNELS) $(HEADERS) $(APP) $(APP_H) src/main.c
 test_model: $(KERNELS) $(HEADERS) tests/test_model.c src/spec.c src/spec.h
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) src/spec.c tests/test_model.c $(LDFLAGS)
 
-test_server: src/json.c src/http.c src/json.h src/http.h tests/test_server.c
-	$(CC) $(CFLAGS) -o $@ src/json.c src/http.c tests/test_server.c $(LDFLAGS)
+test_server: src/json.c src/http.c src/chat.c src/gguf.c src/tokenizer.c src/json.h src/http.h src/chat.h src/gguf.h src/tokenizer.h tests/test_server.c
+	$(CC) $(CFLAGS) -o $@ src/json.c src/http.c src/chat.c src/gguf.c src/tokenizer.c tests/test_server.c $(LDFLAGS)
 
 gguf_inspect: $(KERNELS) $(HEADERS) tools/gguf_inspect.c
 	$(CC) $(CFLAGS) -o $@ $(KERNELS) tools/gguf_inspect.c $(LDFLAGS)

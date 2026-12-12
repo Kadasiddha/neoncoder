@@ -42,7 +42,7 @@ typedef struct {
     tok_t *tok;
     nc_ctx_t *ctx;
     nc_sampler_t *sampler;
-    int n_ctx, loopback;
+    int n_ctx, loopback, no_think;
     char model_id[128];
     int32_t *cache; /* tokens whose K/V are in ctx, in order */
     int n_cache;
@@ -55,7 +55,7 @@ typedef struct {
 
 typedef struct {
     float temp, top_p;
-    int top_k, max_tokens, stream, include_usage;
+    int top_k, max_tokens, stream, include_usage, no_think;
     uint64_t seed;
     const char *stop[MAX_STOPS];
     size_t stop_len[MAX_STOPS];
@@ -131,8 +131,9 @@ static int get_int(const json_t *body, const char *key, double lo, double hi, do
     return 1;
 }
 
-static int parse_params(const json_t *body, params_t *p, char *err, size_t errlen) {
+static int parse_params(const json_t *body, int default_no_think, params_t *p, char *err, size_t errlen) {
     memset(p, 0, sizeof(*p));
+    p->no_think = default_no_think;
     double temp = 1.0, top_p = 1.0, top_k = 40, max_tokens = -1, seed = -1, n = 1;
     if (!get_number(body, "temperature", 0, 2, &temp, err, errlen) ||
         !get_number(body, "top_p", 0, 1, &top_p, err, errlen) ||
@@ -205,6 +206,29 @@ static int parse_params(const json_t *body, params_t *p, char *err, size_t errle
         snprintf(err, errlen, "'response_format' other than text is not supported");
         return 0;
     }
+    const json_t *ctk = json_get(body, "chat_template_kwargs");
+    if (ctk && ctk->type != JSON_NULL) {
+        if (ctk->type != JSON_OBJECT) {
+            snprintf(err, errlen, "'chat_template_kwargs' must be an object");
+            return 0;
+        }
+        const json_t *etk = json_get(ctk, "enable_thinking");
+        if (etk && etk->type != JSON_NULL) {
+            if (etk->type != JSON_BOOL) {
+                snprintf(err, errlen, "'chat_template_kwargs.enable_thinking' must be a boolean");
+                return 0;
+            }
+            p->no_think = !etk->boolean;
+        }
+    }
+    const json_t *et = json_get(body, "enable_thinking");
+    if (et && et->type != JSON_NULL) {
+        if (et->type != JSON_BOOL) {
+            snprintf(err, errlen, "'enable_thinking' must be a boolean");
+            return 0;
+        }
+        p->no_think = !et->boolean;
+    }
 
     p->temp = (float)temp;
     p->top_p = (float)top_p;
@@ -215,7 +239,7 @@ static int parse_params(const json_t *body, params_t *p, char *err, size_t errle
 }
 
 /* Validates the messages and renders them in the model's chat format. */
-static int render_chat(chat_format_t fmt, const json_t *messages, sb_t *out, char *err, size_t errlen) {
+static int render_chat(chat_format_t fmt, const json_t *messages, int no_think, sb_t *out, char *err, size_t errlen) {
     if (!messages || messages->type != JSON_ARRAY || messages->count == 0) {
         snprintf(err, errlen, "'messages' must be a non-empty array");
         return 0;
@@ -260,7 +284,7 @@ static int render_chat(chat_format_t fmt, const json_t *messages, sb_t *out, cha
         }
         if (ok) msgs[i] = (chat_msg_t){r, bodies[i].p ? bodies[i].p : "", bodies[i].len};
     }
-    if (ok) chat_render(fmt, msgs, (int)n, out);
+    if (ok) chat_render_opts(fmt, msgs, (int)n, no_think, out);
     for (size_t i = 0; bodies && i < n; i++) sb_free(&bodies[i]);
     free(bodies);
     free(msgs);
@@ -441,13 +465,13 @@ static void usage_json(sb_t *b, const gen_result_t *g) {
 static void handle_generation(server_t *s, int fd, const json_t *body, int chat, gen_result_t *log) {
     char err[256] = "";
     params_t p;
-    if (!parse_params(body, &p, err, sizeof(err))) {
+    if (!parse_params(body, s->no_think, &p, err, sizeof(err))) {
         send_error(fd, 400, err);
         return;
     }
     sb_t prompt = {0};
     if (chat) {
-        if (!render_chat(s->fmt, json_get(body, "messages"), &prompt, err, sizeof(err))) {
+        if (!render_chat(s->fmt, json_get(body, "messages"), p.no_think, &prompt, err, sizeof(err))) {
             send_error(fd, 400, err);
             sb_free(&prompt);
             return;
@@ -698,6 +722,7 @@ static void serve_usage(const char *argv0) {
             "  -t N         threads\n"
             "  -c N         context size (default 4096)\n"
             "  --precise    fp32 activations in every matmul\n"
+            "  --no-think   default Qwen3 thinking off (overridable via enable_thinking)\n"
             "Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health\n",
             argv0);
 }
@@ -715,7 +740,7 @@ int nc_default_threads(void) {
 
 int serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
-    int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0;
+    int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0, no_think = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         int more = i + 1 < argc;
@@ -725,6 +750,7 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(a, "-t") && more) n_threads = atoi(argv[++i]);
         else if (!strcmp(a, "-c") && more) n_ctx = atoi(argv[++i]);
         else if (!strcmp(a, "--precise")) precise = 1;
+        else if (!strcmp(a, "--no-think")) no_think = 1;
         else {
             serve_usage("neoncoder");
             return 2;
@@ -753,6 +779,7 @@ int serve_main(int argc, char **argv) {
         return 1;
     }
     s.n_ctx = n_ctx;
+    s.no_think = no_think;
     s.n_stop = chat_stop_ids(s.tok, s.stop_ids, 8);
     s.fmt = chat_format(s.m->gguf);
     gguf_str_t name;
@@ -815,8 +842,8 @@ int serve_main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s\n", s.model_id, n_threads, n_ctx,
-            precise ? ", precise" : "");
+    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s%s\n", s.model_id, n_threads, n_ctx,
+            precise ? ", precise" : "", no_think ? ", no-think" : "");
     fprintf(stderr, "neoncoder serve: listening on http://%s%s%s:%d/v1 (one request at a time; Ctrl-C to stop)\n",
             ss.ss_family == AF_INET6 ? "[" : "", addr, ss.ss_family == AF_INET6 ? "]" : "", bound_port);
     if (!s.loopback) fprintf(stderr, "neoncoder serve: warning: not bound to loopback; anyone who can reach this address can use the model\n");

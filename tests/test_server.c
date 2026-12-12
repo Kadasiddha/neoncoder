@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/chat.h"
 #include "../src/http.h"
 #include "../src/json.h"
 
@@ -269,12 +270,74 @@ static void fuzz(int rounds) {
     printf("fuzz: %d rounds, %d damaged JSON docs and %d damaged requests still parsed\n", rounds, ok_json, ok_http);
 }
 
+static void check_chat(void) {
+    chat_msg_t single[] = {{"user", "hi", 2}};
+    sb_t def = {0}, think_on = {0}, think_off = {0};
+    chat_render(CHAT_QWEN3, single, 1, &def);
+    chat_render_opts(CHAT_QWEN3, single, 1, 0, &think_on);
+    chat_render_opts(CHAT_QWEN3, single, 1, 1, &think_off);
+    const char *want_on = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    const char *want_off = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    EXPECT(def.len == strlen(want_on) && !memcmp(def.p, want_on, def.len), "qwen3 default");
+    EXPECT(think_on.len == strlen(want_on) && !memcmp(think_on.p, want_on, think_on.len), "qwen3 no_think=0");
+    EXPECT(think_off.len == strlen(want_off) && !memcmp(think_off.p, want_off, think_off.len), "qwen3 no_think=1");
+    sb_free(&def);
+    sb_free(&think_on);
+    sb_free(&think_off);
+
+    const char *m_sys = "be terse", *m_u1 = "2+2?", *m_a1 = "<think>\n2+2 is 4\n</think>\n\n4", *m_u2 = "3+3?";
+    chat_msg_t multi[] = {
+        {"system", m_sys, strlen(m_sys)},
+        {"user", m_u1, strlen(m_u1)},
+        {"assistant", m_a1, strlen(m_a1)},
+        {"user", m_u2, strlen(m_u2)},
+    };
+    sb_t m_on = {0}, m_off = {0};
+    chat_render_opts(CHAT_QWEN3, multi, 4, 0, &m_on);
+    chat_render_opts(CHAT_QWEN3, multi, 4, 1, &m_off);
+    const char *want_m_on =
+        "<|im_start|>system\nbe terse<|im_end|>\n"
+        "<|im_start|>user\n2+2?<|im_end|>\n"
+        "<|im_start|>assistant\n4<|im_end|>\n"
+        "<|im_start|>user\n3+3?<|im_end|>\n"
+        "<|im_start|>assistant\n";
+    const char *want_m_off =
+        "<|im_start|>system\nbe terse<|im_end|>\n"
+        "<|im_start|>user\n2+2?<|im_end|>\n"
+        "<|im_start|>assistant\n4<|im_end|>\n"
+        "<|im_start|>user\n3+3?<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    EXPECT(m_on.len == strlen(want_m_on) && !memcmp(m_on.p, want_m_on, m_on.len), "qwen3 multi no_think=0");
+    EXPECT(m_off.len == strlen(want_m_off) && !memcmp(m_off.p, want_m_off, m_off.len), "qwen3 multi no_think=1");
+    sb_free(&m_on);
+    sb_free(&m_off);
+
+    sb_t e_on = {0}, e_off = {0};
+    chat_render_opts(CHAT_QWEN3, NULL, 0, 0, &e_on);
+    chat_render_opts(CHAT_QWEN3, NULL, 0, 1, &e_off);
+    EXPECT(!strcmp(e_on.p, "<|im_start|>assistant\n"), "qwen3 empty no_think=0");
+    EXPECT(!strcmp(e_off.p, "<|im_start|>assistant\n<think>\n\n</think>\n\n"), "qwen3 empty no_think=1");
+    sb_free(&e_on);
+    sb_free(&e_off);
+
+    chat_format_t others[] = {CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4};
+    for (size_t i = 0; i < sizeof(others) / sizeof(*others); i++) {
+        sb_t a = {0}, b = {0};
+        chat_render_opts(others[i], single, 1, 0, &a);
+        chat_render_opts(others[i], single, 1, 1, &b);
+        EXPECT(a.len == b.len && !memcmp(a.p, b.p, a.len), "format %d unaffected by no_think", (int)others[i]);
+        sb_free(&a);
+        sb_free(&b);
+    }
+}
+
 int main(int argc, char **argv) {
     check_json_valid();
     check_json_invalid();
     check_roundtrip();
     check_utf8_prefix();
     check_http();
+    check_chat();
     fuzz(argc > 1 ? atoi(argv[1]) : 30000);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

@@ -32,9 +32,13 @@ chat_format_t chat_format(const gguf_t *g);
 /*
  * Appends the rendered conversation plus the assistant generation prompt to
  * out. Each format's default system message, if it has one, is used when none
- * is given. Qwen3 gets the template's default generation prompt (thinking on).
+ * is given. With no_think != 0, Qwen3 appends an empty <think> block after the
+ * generation prompt to disable thinking; other formats ignore no_think.
  * Special tokens appear as text; encode the result with parse_special.
  */
+void chat_render_opts(chat_format_t f, const chat_msg_t *msgs, int n, int no_think, sb_t *out);
+
+/* Equivalent to chat_render_opts(f, msgs, n, 0, out). */
 void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out);
 
 /* Writes the ids that end a reply (end-of-turn / end-of-text tokens the vocabulary has); returns the count. */
