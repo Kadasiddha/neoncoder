@@ -528,6 +528,8 @@ static void embed_row(const nc_weight_t *w, int row, float *out) {
                 out[k * 32 + 16 + i] = (float)((b[k].qs[i] >> 4) - 8) * s;
             }
         }
+    } else if (w->type == GGUF_TYPE_Q4_1) {
+        q41_dequant_row((const q41_block_t *)w->data + (size_t)row * nb, w->cols, out);
     } else if (w->type == GGUF_TYPE_Q6_K) {
         q6k_dequant_row((const q6k_block_t *)w->data + (size_t)row * (w->cols / Q6K_WEIGHTS), w->cols, out);
     } else if (w->type == GGUF_TYPE_Q4_K) {

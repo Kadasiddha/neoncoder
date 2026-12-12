@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "../src/kernels/q4_dot.h"
+#include "../src/kernels/q41.h"
 #include "../src/kernels/q8q8.h"
 #include "../src/model.h"
 #include "../src/spec.h"
@@ -37,7 +38,7 @@ enum { HD3 = 32, HDK = 64, QMAX = H * HDK, KVMAX = HKV * HDK };
  * columns and is stored as Q4_K (layer 0) and Q6_K (layer 1), which int8
  * contexts repack into 4-row groups.
  */
-static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD, g_kquant = 0;
+static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD, g_kquant = 0, g_embd_type = 2;
 static void set_qwen3(int hd) {
     g_qwen3 = hd != 0;
     g_hd = hd ? hd : HD;
@@ -104,6 +105,15 @@ static void add_matrix(const char *name, uint32_t type, uint64_t cols, uint64_t 
         }
         t->data = b;
         t->nbytes = nb * sizeof(*b);
+    } else if (type == 3) {
+        q41_block_t *b = malloc(nb * sizeof(*b));
+        for (size_t i = 0; i < nb; i++) {
+            for (int k = 0; k < 16; k++) b[i].qs[k] = (uint8_t)rand();
+            b[i].scale = (__fp16)(0.02f + 0.05f * (float)rand() / (float)RAND_MAX);
+            b[i].min = (__fp16)(-0.4f + 0.8f * (float)rand() / (float)RAND_MAX);
+        }
+        t->data = b;
+        t->nbytes = nb * sizeof(*b);
     } else if (type == 8) {
         q8_0_block_t *b = malloc(nb * sizeof(*b));
         for (size_t i = 0; i < nb; i++) {
@@ -139,7 +149,7 @@ static void add_matrix(const char *name, uint32_t type, uint64_t cols, uint64_t 
 static void build_tensors_seed(unsigned seed) {
     srand(seed);
     n_tensors = 0;
-    add_matrix("token_embd.weight", 2, D, V);
+    add_matrix("token_embd.weight", (uint32_t)g_embd_type, D, V);
     add_matrix("output.weight", 8, D, V);
     add_f32("output_norm.weight", D, 1.0f, 0.1f);
     for (int l = 0; l < L; l++) {
@@ -308,6 +318,12 @@ static double *dequant(const tensor_t *t) {
             for (int k = 0; k < 16; k++) {
                 o[k] = ((b->qs[k] & 0x0F) - 8) * (double)b->scale;
                 o[16 + k] = ((b->qs[k] >> 4) - 8) * (double)b->scale;
+            }
+        } else if (t->type == 3) {
+            const q41_block_t *b = (const q41_block_t *)t->data + i;
+            for (int k = 0; k < 16; k++) {
+                o[k] = (b->qs[k] & 0x0F) * (double)b->scale + (double)b->min;
+                o[16 + k] = (b->qs[k] >> 4) * (double)b->scale + (double)b->min;
             }
         } else {
             const q8_0_block_t *b = (const q8_0_block_t *)t->data + i;
@@ -665,6 +681,13 @@ int main(void) {
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
     g_kquant = 0;
     set_qwen3(0);
+
+    /* Q4_1 token embeddings: embed_row must dequantize Q4_1 instead of falling through to Q8_0. */
+    g_embd_type = 3;
+    build_tensors_seed(79);
+    check_model("qwen2", HD, 0, 0);
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    g_embd_type = 2;
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
