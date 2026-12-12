@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,7 @@ static void set_err(char *err, size_t errlen, const char *fmt, ...) {
 /* GPT-2 byte <-> code point mapping: printable bytes map to themselves, the rest to 256+. */
 static uint32_t byte_cp[256];
 static int16_t cp_byte[324];
+static pthread_once_t map_once = PTHREAD_ONCE_INIT;
 
 static void init_byte_map(void) {
     int n = 0;
@@ -677,11 +679,7 @@ static int cmp_added(const void *a, const void *b) {
 }
 
 tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
-    static int map_ready = 0;
-    if (!map_ready) {
-        init_byte_map();
-        map_ready = 1;
-    }
+    pthread_once(&map_once, init_byte_map);
     gguf_str_t model;
     if (!gguf_get_str(g, "tokenizer.ggml.model", &model) || !gguf_str_eq(model, "gpt2")) {
         set_err(err, errlen, "tokenizer.ggml.model is not \"gpt2\"");

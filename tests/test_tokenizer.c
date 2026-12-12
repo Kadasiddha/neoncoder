@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -385,6 +386,105 @@ static void check_speed(const tok_t *t) {
     }
 }
 
+#define CONCURRENT_THREADS 4
+#define CONCURRENT_SAMPLES 3
+
+static const char *const concurrent_samples[CONCURRENT_SAMPLES] = {
+    "int main(void) { return 0; }",
+    "caf\xc3\xa9 12345 \xf0\x9f\x98\x80",
+    "hello\nworld\t  foo",
+};
+
+typedef struct {
+    const gguf_t *g;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int go;
+} concurrent_gate_t;
+
+typedef struct {
+    concurrent_gate_t *gate;
+    int loaded;
+    int32_t n_vocab;
+    int32_t *ids[CONCURRENT_SAMPLES];
+    size_t n_ids[CONCURRENT_SAMPLES];
+    int round_ok[CONCURRENT_SAMPLES];
+    char err[256];
+} concurrent_worker_t;
+
+static void *concurrent_load_worker(void *arg) {
+    concurrent_worker_t *w = arg;
+    pthread_mutex_lock(&w->gate->mu);
+    while (!w->gate->go) pthread_cond_wait(&w->gate->cv, &w->gate->mu);
+    pthread_mutex_unlock(&w->gate->mu);
+
+    tok_t *t = tok_load(w->gate->g, w->err, sizeof(w->err));
+    if (!t) return NULL;
+    w->loaded = 1;
+    w->n_vocab = tok_n_vocab(t);
+    for (int s = 0; s < CONCURRENT_SAMPLES; s++) {
+        const char *txt = concurrent_samples[s];
+        size_t len = strlen(txt);
+        w->ids[s] = encode(t, txt, len, 1, &w->n_ids[s]);
+        if (w->ids[s]) {
+            size_t dl;
+            char *back = decode_all(t, w->ids[s], w->n_ids[s], &dl);
+            w->round_ok[s] = back && dl == len && !memcmp(back, txt, len);
+            free(back);
+        }
+    }
+    tok_free(t);
+    return NULL;
+}
+
+static void check_concurrent_load(const gguf_t *g) {
+    concurrent_gate_t gate = {
+        .g = g,
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+        .go = 0,
+    };
+    pthread_t th[CONCURRENT_THREADS];
+    concurrent_worker_t w[CONCURRENT_THREADS];
+    memset(w, 0, sizeof(w));
+
+    int started = 0;
+    for (int i = 0; i < CONCURRENT_THREADS; i++) {
+        w[i].gate = &gate;
+        int rc = pthread_create(&th[i], NULL, concurrent_load_worker, &w[i]);
+        EXPECT(rc == 0, "pthread_create %d failed (%d)", i, rc);
+        if (rc != 0) break;
+        started++;
+    }
+
+    pthread_mutex_lock(&gate.mu);
+    gate.go = 1;
+    pthread_cond_broadcast(&gate.cv);
+    pthread_mutex_unlock(&gate.mu);
+
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+
+    for (int i = 0; i < started; i++) {
+        EXPECT(w[i].loaded, "thread %d tok_load failed: %s", i, w[i].err);
+        if (!w[i].loaded) continue;
+        EXPECT(w[i].n_vocab > 0 && w[i].n_vocab == w[0].n_vocab,
+               "thread %d n_vocab mismatch (%d vs %d)", i, w[i].n_vocab, w[0].n_vocab);
+        for (int s = 0; s < CONCURRENT_SAMPLES; s++) {
+            EXPECT(w[i].ids[s] != NULL && w[i].round_ok[s],
+                   "thread %d sample %d encode/round-trip failed", i, s);
+            if (w[0].ids[s] && w[i].ids[s]) {
+                EXPECT(w[i].n_ids[s] == w[0].n_ids[s] &&
+                           !memcmp(w[i].ids[s], w[0].ids[s], sizeof(int32_t) * w[0].n_ids[s]),
+                       "thread %d sample %d tok_encode mismatch", i, s);
+            }
+        }
+    }
+    for (int i = 0; i < started; i++)
+        for (int s = 0; s < CONCURRENT_SAMPLES; s++) free(w[i].ids[s]);
+}
+
 int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : "models/qwen2.5-coder-0.5b-q4_0/model.gguf";
     const char *corpus = argc > 2 ? argv[2] : "tests/data/tokenizer_corpus.bin";
@@ -395,6 +495,7 @@ int main(int argc, char **argv) {
         printf("cannot open %s: %s\n", model, err);
         return 1;
     }
+    check_concurrent_load(g);
     double t0 = now_sec();
     tok_t *t = tok_load(g, err, sizeof(err));
     double load = now_sec() - t0;
