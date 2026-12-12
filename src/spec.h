@@ -24,6 +24,9 @@ typedef struct {
 /* Called for each generated token; return nonzero to stop. */
 typedef int (*nc_spec_emit_fn)(void *user, int32_t id);
 
+/* Same token strings for every id the draft can produce (the target may have extra padding entries). */
+int nc_same_vocab(const nc_model_t *target, const nc_model_t *draft);
+
 /*
  * k: most tokens proposed per round. p_min: the draft stops proposing once its
  * most likely token has probability below this (0 = always propose k). It only

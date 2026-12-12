@@ -1,9 +1,20 @@
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "spec.h"
 
 #define MAX_DRAFT 16
+
+int nc_same_vocab(const nc_model_t *target, const nc_model_t *draft) {
+    if (!target || !draft || !target->gguf || !draft->gguf) return 0;
+    const gguf_kv_t *a = gguf_find_kv(target->gguf, "tokenizer.ggml.tokens");
+    const gguf_kv_t *b = gguf_find_kv(draft->gguf, "tokenizer.ggml.tokens");
+    if (!a || !b || !a->strs || !b->strs || b->count > a->count || draft->n_vocab > target->n_vocab) return 0;
+    for (uint64_t i = 0; i < b->count; i++)
+        if (a->strs[i].len != b->strs[i].len || memcmp(a->strs[i].ptr, b->strs[i].ptr, a->strs[i].len)) return 0;
+    return 1;
+}
 
 static int32_t argmax(const float *v, int n) {
     int32_t best = 0;

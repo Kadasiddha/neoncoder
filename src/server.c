@@ -24,6 +24,7 @@
 #include "model.h"
 #include "sample.h"
 #include "server.h"
+#include "spec.h"
 #include "tokenizer.h"
 
 #define MAX_STOPS 4
@@ -38,15 +39,16 @@ static void on_signal(int sig) {
 }
 
 typedef struct {
-    nc_model_t *m;
+    nc_model_t *m, *dm;
     tok_t *tok;
-    nc_ctx_t *ctx;
+    nc_ctx_t *ctx, *dctx;
     nc_sampler_t *sampler;
-    int n_ctx, loopback, no_think;
+    int n_ctx, loopback, no_think, draft_n;
+    float draft_p;
     const char *api_key;
     char model_id[128];
-    int32_t *cache; /* tokens whose K/V are in ctx, in order */
-    int n_cache;
+    int32_t *cache, *dcache; /* tokens whose K/V are in ctx / dctx, in order */
+    int n_cache, n_dcache;
     int32_t stop_ids[8];
     int n_stop;
     chat_format_t fmt;
@@ -355,7 +357,8 @@ static int find_bytes(const char *h, size_t hn, size_t from, const char *n, size
     return 0;
 }
 
-static int eval_prompt(server_t *s, const int32_t *ids, int n, int *reused) {
+static int eval_prompt(server_t *s, const int32_t *ids, int n, int want_draft, int *reused, int *draft_synced) {
+    *draft_synced = 0;
     int keep = 0;
     if (nc_pos(s->ctx) == s->n_cache) {
         /* Always evaluate at least one token so logits are populated for the prompt's end. */
@@ -378,14 +381,105 @@ static int eval_prompt(server_t *s, const int32_t *ids, int n, int *reused) {
     memcpy(s->cache + keep, ids + keep, sizeof(int32_t) * (size_t)(n - keep));
     s->n_cache = n;
     *reused = keep;
+
+    if (!want_draft || !s->dctx) return 0;
+    for (int i = 0; i < n; i++)
+        if (ids[i] < 0 || ids[i] >= s->dm->n_vocab) return 0;
+
+    int dkeep = 0;
+    if (nc_pos(s->dctx) == s->n_dcache) {
+        int limit = s->n_dcache < n ? s->n_dcache : n;
+        while (dkeep < limit && ids[dkeep] == s->dcache[dkeep]) dkeep++;
+    }
+    if (dkeep == 0) {
+        nc_reset(s->dctx);
+        s->n_dcache = 0;
+    } else if (dkeep < s->n_dcache) {
+        nc_truncate(s->dctx, dkeep);
+        s->n_dcache = dkeep;
+    }
+    if (dkeep < n) {
+        if (nc_eval(s->dctx, ids + dkeep, n - dkeep, 0)) {
+            nc_reset(s->dctx);
+            s->n_dcache = 0;
+            return 0;
+        }
+        memcpy(s->dcache + dkeep, ids + dkeep, sizeof(int32_t) * (size_t)(n - dkeep));
+        s->n_dcache = n;
+    }
+    *draft_synced = 1;
     return 0;
+}
+
+typedef struct {
+    server_t *s;
+    const params_t *p;
+    emit_fn emit;
+    void *user;
+    gen_result_t *res;
+    sb_t text;
+    size_t emitted, max_stop;
+    int hit_stop, aborted, oom;
+} stream_buf_t;
+
+/* Appends `id`'s piece, checks text stop sequences, and flushes UTF-8-safe bytes. Returns nonzero to stop. */
+static int push_token(stream_buf_t *b, int32_t id) {
+    size_t plen;
+    const char *piece = tok_piece(b->s->tok, id, &plen);
+    if (piece) sb_put(&b->text, piece, plen);
+    if (b->text.oom) {
+        b->oom = 1;
+        b->aborted = 1;
+        return 1;
+    }
+
+    size_t at, cut = b->text.len;
+    int hit = 0;
+    /* Emitted bytes never start a stop match (they were held back), so searching from there suffices. */
+    for (int k = 0; k < b->p->n_stop; k++) {
+        if (find_bytes(b->text.p, b->text.len, b->emitted, b->p->stop[k], b->p->stop_len[k], &at) && at < cut) {
+            cut = at;
+            hit = 1;
+        }
+    }
+    if (hit) {
+        if (cut > b->emitted && b->emit(b->user, b->text.p + b->emitted, cut - b->emitted)) b->aborted = 1;
+        else b->hit_stop = 1;
+        b->emitted = cut;
+        b->text.len = cut;
+        return 1;
+    }
+    /* Hold back bytes that could still begin a stop sequence or finish a UTF-8 character. */
+    size_t hold = b->max_stop ? b->max_stop - 1 : 0;
+    size_t safe = utf8_complete_prefix(b->text.p, b->text.len > hold ? b->text.len - hold : 0);
+    if (safe > b->emitted) {
+        if (b->emit(b->user, b->text.p + b->emitted, safe - b->emitted)) {
+            b->aborted = 1;
+            return 1;
+        }
+        b->emitted = safe;
+    }
+    return 0;
+}
+
+static int spec_emit(void *user, int32_t id) {
+    stream_buf_t *b = user;
+    /* Record token id for KV cache sync; nc_spec_generate may keep batch[i] in ctx even if g_stop fires. */
+    b->s->cache[b->s->n_cache + b->res->completion_tokens] = id;
+    if (g_stop) {
+        b->aborted = 1;
+        return 1;
+    }
+    b->res->completion_tokens++;
+    return push_token(b, id);
 }
 
 static int generate(server_t *s, const int32_t *ids, int n_ids, const params_t *p, emit_fn emit, void *user,
                     gen_result_t *res) {
     memset(res, 0, sizeof(*res));
     res->prompt_tokens = n_ids;
-    if (eval_prompt(s, ids, n_ids, &res->reused_tokens)) return -1;
+    int draft_synced = 0;
+    if (eval_prompt(s, ids, n_ids, p->temp <= 0.0f, &res->reused_tokens, &draft_synced)) return -1;
     nc_sampler_seed(s->sampler, p->seed);
 
     int room = s->n_ctx - n_ids;
@@ -394,63 +488,56 @@ static int generate(server_t *s, const int32_t *ids, int n_ids, const params_t *
     for (int i = 0; i < p->n_stop; i++)
         if (p->stop_len[i] > max_stop) max_stop = p->stop_len[i];
 
-    sb_t text = {0};
-    size_t emitted = 0;
+    stream_buf_t sb = {s, p, emit, user, res, {0}, 0, max_stop, 0, 0, 0};
     int rc = 0;
-    res->finish = "length";
-    for (int i = 0; i < max_tokens; i++) {
-        if (g_stop) {
-            res->finish = NULL;
-            break;
+    if (draft_synced) {
+        int n_gen = nc_spec_generate(s->ctx, s->dctx, s->draft_n, s->draft_p, max_tokens, s->stop_ids, s->n_stop,
+                                     spec_emit, &sb, NULL);
+        if (n_gen < 0 || sb.oom) {
+            nc_reset(s->ctx);
+            s->n_cache = 0;
+            nc_reset(s->dctx);
+            s->n_dcache = 0;
+            sb_free(&sb.text);
+            return -1;
         }
-        int32_t id = nc_sample(s->sampler, nc_logits(s->ctx), p->temp, p->top_k, p->top_p);
-        int is_stop = 0;
-        for (int k = 0; k < s->n_stop; k++) is_stop |= id == s->stop_ids[k];
-        if (is_stop) {
-            res->finish = "stop";
-            break;
-        }
-        res->completion_tokens++;
-        size_t plen;
-        const char *piece = tok_piece(s->tok, id, &plen);
-        if (piece) sb_put(&text, piece, plen);
-        if (text.oom) {
-            rc = -1;
-            break;
-        }
+        s->n_cache = nc_pos(s->ctx);
+        s->n_dcache = nc_pos(s->dctx);
+        if (s->n_dcache > n_ids)
+            memcpy(s->dcache + n_ids, s->cache + n_ids, sizeof(int32_t) * (size_t)(s->n_dcache - n_ids));
 
-        size_t at, cut = text.len;
-        int hit = 0;
-        /* Emitted bytes never start a stop match (they were held back), so searching from there suffices. */
-        for (int k = 0; k < p->n_stop; k++) {
-            if (find_bytes(text.p, text.len, emitted, p->stop[k], p->stop_len[k], &at) && at < cut) {
-                cut = at;
-                hit = 1;
-            }
-        }
-        if (hit) {
-            if (cut > emitted && emit(user, text.p + emitted, cut - emitted)) res->finish = NULL;
-            else res->finish = "stop";
-            emitted = cut;
-            text.len = cut;
-            break;
-        }
-        /* Hold back bytes that could still begin a stop sequence or finish a UTF-8 character. */
-        size_t hold = max_stop ? max_stop - 1 : 0;
-        size_t safe = utf8_complete_prefix(text.p, text.len > hold ? text.len - hold : 0);
-        if (safe > emitted) {
-            if (emit(user, text.p + emitted, safe - emitted)) {
-                res->finish = NULL;
+        if (sb.aborted || g_stop) res->finish = NULL;
+        else if (sb.hit_stop) res->finish = "stop";
+        else if (n_gen < max_tokens && nc_pos(s->ctx) < nc_ctx_size(s->ctx)) res->finish = "stop";
+        else res->finish = "length";
+    } else {
+        res->finish = "length";
+        for (int i = 0; i < max_tokens; i++) {
+            if (g_stop) {
+                sb.aborted = 1;
                 break;
             }
-            emitted = safe;
+            int32_t id = nc_sample(s->sampler, nc_logits(s->ctx), p->temp, p->top_k, p->top_p);
+            int is_stop = 0;
+            for (int k = 0; k < s->n_stop; k++) is_stop |= id == s->stop_ids[k];
+            if (is_stop) {
+                res->finish = "stop";
+                break;
+            }
+            res->completion_tokens++;
+            if (push_token(&sb, id)) break;
+            if (i + 1 == max_tokens) break;
+            if (nc_eval(s->ctx, &id, 1, 0)) break;
+            s->cache[s->n_cache++] = id;
         }
-        if (i + 1 == max_tokens) break;
-        if (nc_eval(s->ctx, &id, 1, 0)) break;
-        s->cache[s->n_cache++] = id;
+        if (sb.oom) rc = -1;
+        else if (sb.aborted || g_stop) res->finish = NULL;
+        else if (sb.hit_stop) res->finish = "stop";
     }
-    if (res->finish && text.len > emitted && emit(user, text.p + emitted, text.len - emitted)) res->finish = NULL;
-    sb_free(&text);
+    if (rc == 0 && res->finish && sb.text.len > sb.emitted &&
+        emit(user, sb.text.p + sb.emitted, sb.text.len - sb.emitted))
+        res->finish = NULL;
+    sb_free(&sb.text);
     return rc;
 }
 
@@ -796,6 +883,9 @@ static void serve_usage(const char *argv0) {
             "  --precise       fp32 activations in every matmul\n"
             "  --no-think      default Qwen3 thinking off (overridable via enable_thinking)\n"
             "  --api-key KEY   require Authorization: Bearer KEY on /v1/* endpoints\n"
+            "  --draft PATH    speculative decoding with this smaller model of the same family (greedy requests)\n"
+            "  --draft-n N     most tokens the draft proposes per step (default 4)\n"
+            "  --draft-p P     the draft stops proposing when its top token's probability < P (default 0.7)\n"
             "Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health\n",
             argv0);
 }
@@ -812,8 +902,9 @@ int nc_default_threads(void) {
 }
 
 int serve_main(int argc, char **argv) {
-    const char *model_path = NULL, *host = "127.0.0.1", *api_key = NULL;
-    int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0, no_think = 0;
+    const char *model_path = NULL, *host = "127.0.0.1", *api_key = NULL, *draft_path = NULL;
+    int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0, no_think = 0, draft_n = 4;
+    float draft_p = 0.7f;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         int more = i + 1 < argc;
@@ -825,6 +916,9 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(a, "--precise")) precise = 1;
         else if (!strcmp(a, "--no-think")) no_think = 1;
         else if (!strcmp(a, "--api-key") && more) api_key = argv[++i];
+        else if (!strcmp(a, "--draft") && more) draft_path = argv[++i];
+        else if (!strcmp(a, "--draft-n") && more) draft_n = atoi(argv[++i]);
+        else if (!strcmp(a, "--draft-p") && more) draft_p = strtof(argv[++i], NULL);
         else {
             serve_usage("neoncoder");
             return 2;
@@ -836,12 +930,14 @@ int serve_main(int argc, char **argv) {
     }
     if (n_threads <= 0) n_threads = nc_default_threads();
 
+    int rc = 1, lfd = -1;
+    struct addrinfo *ai = NULL;
     server_t s = {0};
     char err[512];
     s.m = nc_model_load(model_path, err, sizeof(err));
     if (!s.m) {
         fprintf(stderr, "error: %s\n", err);
-        return 1;
+        goto cleanup;
     }
     s.tok = tok_load(s.m->gguf, err, sizeof(err));
     s.ctx = s.tok ? nc_ctx_create(s.m, n_ctx, n_threads, precise, err, sizeof(err)) : NULL;
@@ -850,10 +946,29 @@ int serve_main(int argc, char **argv) {
     s.buf = malloc(HTTP_MAX_HEAD + HTTP_MAX_BODY);
     if (!s.tok || !s.ctx || !s.sampler || !s.cache || !s.buf) {
         fprintf(stderr, "error: %s\n", s.tok && s.ctx ? "out of memory" : err);
-        return 1;
+        goto cleanup;
+    }
+    if (draft_path) {
+        s.dm = nc_model_load(draft_path, err, sizeof(err));
+        if (!s.dm) {
+            fprintf(stderr, "error: draft: %s\n", err);
+            goto cleanup;
+        }
+        if (!nc_same_vocab(s.m, s.dm)) {
+            fprintf(stderr, "error: the draft model's vocabulary differs from the target's\n");
+            goto cleanup;
+        }
+        s.dctx = nc_ctx_create(s.dm, n_ctx, n_threads, precise, err, sizeof(err));
+        s.dcache = malloc(sizeof(int32_t) * (size_t)n_ctx);
+        if (!s.dctx || !s.dcache) {
+            fprintf(stderr, "error: draft: %s\n", s.dctx ? "out of memory" : err);
+            goto cleanup;
+        }
     }
     s.n_ctx = n_ctx;
     s.no_think = no_think;
+    s.draft_n = draft_n;
+    s.draft_p = draft_p;
     s.api_key = api_key;
     s.n_stop = chat_stop_ids(s.tok, s.stop_ids, 8);
     s.fmt = chat_format(s.m->gguf);
@@ -865,7 +980,7 @@ int serve_main(int argc, char **argv) {
         snprintf(s.model_id, sizeof(s.model_id), "%s", base ? base + 1 : model_path);
     }
 
-    struct addrinfo hints = {0}, *ai = NULL;
+    struct addrinfo hints = {0};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
@@ -874,9 +989,8 @@ int serve_main(int argc, char **argv) {
     int gai = getaddrinfo(host, port_s, &hints, &ai);
     if (gai) {
         fprintf(stderr, "error: cannot resolve %s: %s\n", host, gai_strerror(gai));
-        return 1;
+        goto cleanup;
     }
-    int lfd = -1;
     struct addrinfo *a;
     for (a = ai; a; a = a->ai_next) {
         lfd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
@@ -889,8 +1003,7 @@ int serve_main(int argc, char **argv) {
     }
     if (lfd < 0) {
         fprintf(stderr, "error: cannot listen on %s:%d: %s\n", host, port, strerror(errno));
-        freeaddrinfo(ai);
-        return 1;
+        goto cleanup;
     }
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
@@ -909,6 +1022,7 @@ int serve_main(int argc, char **argv) {
         s.loopback = IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr);
     }
     freeaddrinfo(ai);
+    ai = NULL;
 
     struct sigaction sa = {0};
     sa.sa_handler = on_signal;
@@ -917,8 +1031,9 @@ int serve_main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s%s%s\n", s.model_id, n_threads, n_ctx,
-            precise ? ", precise" : "", no_think ? ", no-think" : "", api_key ? ", api-key" : "");
+    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s%s%s%s\n", s.model_id, n_threads, n_ctx,
+            precise ? ", precise" : "", no_think ? ", no-think" : "", api_key ? ", api-key" : "",
+            s.dctx ? ", draft" : "");
     fprintf(stderr, "neoncoder serve: listening on http://%s%s%s:%d/v1 (one request at a time; Ctrl-C to stop)\n",
             ss.ss_family == AF_INET6 ? "[" : "", addr, ss.ss_family == AF_INET6 ? "]" : "", bound_port);
     if (!s.loopback) fprintf(stderr, "neoncoder serve: warning: not bound to loopback; anyone who can reach this address can use the model\n");
@@ -941,12 +1056,19 @@ int serve_main(int argc, char **argv) {
         linger_close(fd);
     }
     fprintf(stderr, "\nneoncoder serve: shutting down\n");
-    close(lfd);
+    rc = 0;
+
+cleanup:
+    if (lfd >= 0) close(lfd);
+    if (ai) freeaddrinfo(ai);
     free(s.buf);
+    free(s.dcache);
     free(s.cache);
     nc_sampler_free(s.sampler);
+    nc_ctx_free(s.dctx);
     nc_ctx_free(s.ctx);
     tok_free(s.tok);
+    nc_model_free(s.dm);
     nc_model_free(s.m);
-    return 0;
+    return rc;
 }

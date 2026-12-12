@@ -82,8 +82,8 @@ def post(path, body, port=None):
     return st, json.loads(data)
 
 
-def stream(path, body):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+def stream(path, body, port=None):
+    c = http.client.HTTPConnection("127.0.0.1", port or PORT, timeout=120)
     c.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     r = c.getresponse()
     events = []
@@ -138,6 +138,7 @@ try:
                            {"role": "user", "content": "Now add a docstring."}], "temperature": 0, "max_tokens": 16}
     n_logs = len(log_lines)
     st, resp = post("/v1/chat/completions", follow)
+    follow_content = resp["choices"][0]["message"]["content"]
     reused_follow = last_reused(n_logs)
     follow_prompt_tokens = resp["usage"]["prompt_tokens"]
     check(st == 200 and reused_follow is not None and reused_follow > 0,
@@ -210,10 +211,11 @@ try:
     U = {"messages": [{"role": "user", "content": "Translate 'good morning' to Chinese, Japanese and Hindi. Include an emoji."}],
          "temperature": 0, "max_tokens": 48}
     st, resp = post("/v1/chat/completions", U)
+    u_content = resp["choices"][0]["message"]["content"]
     st2, ct, events = stream("/v1/chat/completions", dict(U, stream=True))
     streamed = "".join(json.loads(e)["choices"][0]["delta"].get("content", "") for e in events[:-1] if json.loads(e)["choices"])
-    check(st == 200 and streamed == resp["choices"][0]["message"]["content"] and any(ord(ch) > 127 for ch in streamed),
-          f"unicode stream: {streamed!r} vs {resp['choices'][0]['message']['content']!r}")
+    check(st == 200 and streamed == u_content and any(ord(ch) > 127 for ch in streamed),
+          f"unicode stream: {streamed!r} vs {u_content!r}")
 
     # --- errors
     def expect_error(status, method, path, body=None, raw=None, headers=None, what="", port=None):
@@ -273,6 +275,85 @@ try:
             auth_srv.kill()
             auth_rc = -1
     check(auth_rc == 0, f"--api-key server exit code: {auth_rc}")
+
+    # --- --draft speculative decoding (self-draft)
+    draft_srv, draft_port, _ = start_server(["--draft", MODEL, "--draft-n", "4", "--draft-p", "0.7"])
+    try:
+        st, d_chat = post("/v1/chat/completions", {"model": model_id, "messages": [{"role": "user", "content": Q}],
+                                                   "temperature": 0, "max_tokens": 64}, port=draft_port)
+        check(st == 200 and d_chat["choices"][0]["message"]["content"] == content and
+              d_chat["choices"][0]["finish_reason"] == "length" and d_chat["usage"]["completion_tokens"] == 64,
+              f"--draft chat mismatch: {d_chat}")
+
+        st, ct, d_events = stream("/v1/chat/completions",
+                                  {"messages": [{"role": "user", "content": Q}], "temperature": 0,
+                                   "max_tokens": 64, "stream": True, "stream_options": {"include_usage": True}},
+                                  port=draft_port)
+        d_chunks = [json.loads(e) for e in d_events[:-1]]
+        d_streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in d_chunks if c["choices"])
+        check(st == 200 and d_events[-1] == "[DONE]" and d_streamed == content and
+              d_chunks[-1]["choices"] == [] and d_chunks[-1]["usage"]["completion_tokens"] == 64,
+              f"--draft stream chat mismatch: {d_streamed!r}")
+
+        st, d_comp = post("/v1/completions", {"prompt": P, "temperature": 0, "max_tokens": 48}, port=draft_port)
+        check(st == 200 and d_comp["choices"][0]["text"] == expected and
+              d_comp["choices"][0]["finish_reason"] == "length",
+              f"--draft completion mismatch: {d_comp}")
+
+        st, d_stop = post("/v1/completions",
+                          {"prompt": P, "temperature": 0, "max_tokens": 48, "stop": ["return", "zzz"]},
+                          port=draft_port)
+        check(st == 200 and d_stop["choices"][0]["text"] == expected[:cut] and
+              d_stop["choices"][0]["finish_reason"] == "stop",
+              f"--draft stop sequence mismatch: {d_stop}")
+
+        st, ct, d_stop_ev = stream("/v1/completions",
+                                   {"prompt": P, "temperature": 0, "max_tokens": 48, "stop": "return", "stream": True},
+                                   port=draft_port)
+        d_stop_chunks = [json.loads(e) for e in d_stop_ev[:-1]]
+        d_stop_stream = "".join(c["choices"][0]["text"] for c in d_stop_chunks)
+        check(st == 200 and d_stop_ev[-1] == "[DONE]" and d_stop_stream == expected[:cut] and
+              d_stop_chunks[-1]["choices"][0]["finish_reason"] == "stop",
+              f"--draft streamed stop sequence mismatch: {d_stop_stream!r}")
+
+        # Alternate non-greedy (temp=0.7) and greedy (temp=0) requests to verify dctx/dcache resync.
+        st, d_samp = post("/v1/completions", {"prompt": "int main(", "temperature": 0.7, "seed": 7, "max_tokens": 24},
+                          port=draft_port)
+        check(st == 200 and d_samp["choices"][0]["finish_reason"] == "length", f"--draft temp=0.7: {d_samp}")
+
+        st, d_follow = post("/v1/chat/completions", follow, port=draft_port)
+        check(st == 200 and d_follow["choices"][0]["message"]["content"] == follow_content,
+              f"--draft follow after temp=0.7 mismatch: {d_follow['choices'][0]['message']['content']!r} vs {follow_content!r}")
+
+        st, d_samp2 = post("/v1/chat/completions",
+                           {"messages": [{"role": "user", "content": Q}], "temperature": 0.7, "seed": 11, "max_tokens": 16},
+                           port=draft_port)
+        check(st == 200, f"--draft chat temp=0.7: {d_samp2}")
+
+        st, ct, d_u_ev = stream("/v1/chat/completions", dict(U, stream=True), port=draft_port)
+        d_u_stream = "".join(json.loads(e)["choices"][0]["delta"].get("content", "")
+                             for e in d_u_ev[:-1] if json.loads(e)["choices"])
+        check(st == 200 and d_u_stream == u_content,
+              f"--draft unicode stream after temp=0.7 mismatch: {d_u_stream!r} vs {u_content!r}")
+
+        # Stop-token-id finish_reason == "stop"
+        short_req = {"messages": [{"role": "user", "content": "Reply with only the word ok."}],
+                     "temperature": 0, "max_tokens": 64}
+        st_ref, ref_short = post("/v1/chat/completions", short_req)
+        st_drf, drf_short = post("/v1/chat/completions", short_req, port=draft_port)
+        check(st_ref == 200 and st_drf == 200 and
+              drf_short["choices"][0]["message"]["content"] == ref_short["choices"][0]["message"]["content"] and
+              drf_short["choices"][0]["finish_reason"] == ref_short["choices"][0]["finish_reason"] and
+              drf_short["usage"]["completion_tokens"] == ref_short["usage"]["completion_tokens"],
+              f"--draft stop-id check: {drf_short} vs {ref_short}")
+    finally:
+        draft_srv.send_signal(signal.SIGINT)
+        try:
+            draft_rc = draft_srv.wait(15)
+        except subprocess.TimeoutExpired:
+            draft_srv.kill()
+            draft_rc = -1
+    check(draft_rc == 0, f"--draft server exit code: {draft_rc}")
 
 
     def raw_exchange(payload, read=True):

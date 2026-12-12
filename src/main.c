@@ -40,7 +40,7 @@ static void print_version(void) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf -p prompt [options]\n"
-            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise] [--no-think] [--api-key KEY]\n"
+            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise] [--no-think] [--api-key KEY] [--draft PATH] [--draft-n N] [--draft-p P]\n"
             "       %s --version\n"
             "  -m PATH      GGUF model (qwen2, llama or glm4 architecture)\n"
             "  -p TEXT      prompt (use -f to read it from a file)\n"
@@ -110,16 +110,6 @@ static int emit_token(void *user, int32_t id) {
     }
     fflush(stdout);
     return 0;
-}
-
-/* Same token strings for every id the draft can produce (the target may have extra padding entries). */
-static int same_vocab(const nc_model_t *target, const nc_model_t *draft) {
-    const gguf_kv_t *a = gguf_find_kv(target->gguf, "tokenizer.ggml.tokens");
-    const gguf_kv_t *b = gguf_find_kv(draft->gguf, "tokenizer.ggml.tokens");
-    if (!a || !b || !a->strs || !b->strs || b->count > a->count || draft->n_vocab > target->n_vocab) return 0;
-    for (uint64_t i = 0; i < b->count; i++)
-        if (a->strs[i].len != b->strs[i].len || memcmp(a->strs[i].ptr, b->strs[i].ptr, a->strs[i].len)) return 0;
-    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -286,7 +276,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: draft: %s\n", err);
             goto cleanup;
         }
-        if (!same_vocab(m, dm)) {
+        if (!nc_same_vocab(m, dm)) {
             fprintf(stderr, "error: the draft model's vocabulary differs from the target's\n");
             goto cleanup;
         }
