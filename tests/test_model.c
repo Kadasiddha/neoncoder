@@ -160,7 +160,7 @@ static void build_tensors_seed(unsigned seed) {
         add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
         add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
         add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
-        uint32_t wo_type = g_kquant == 1 ? (l == 0 ? 12 : 14) : g_kquant == 2 ? 13 : 2;
+        uint32_t wo_type = g_kquant == 1 ? (l == 0 ? 12 : 14) : g_kquant == 2 ? 13 : g_kquant == 3 ? 3 : 2;
         add_matrix(T("attn_output.weight"), wo_type, (uint64_t)g_qd, D);
         add_matrix(T("ffn_gate.weight"), 2, D, F);
         add_matrix(T("ffn_up.weight"), 2, D, F);
@@ -508,7 +508,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     for (int precise = 0; precise <= 1; precise++) {
         base[precise] = run(precise ? mp : m, ids, N, 4, precise, 0);
         if (g_kquant && !precise) {
-            uint32_t t0 = g_kquant == 1 ? 12 : 13, t1 = g_kquant == 1 ? 14 : 13;
+            uint32_t t0 = g_kquant == 1 ? 12 : g_kquant == 2 ? 13 : 3, t1 = g_kquant == 1 ? 14 : g_kquant == 2 ? 13 : 3;
             EXPECT(m->layers[0].wo.type == t0 && m->layers[0].wo.packed && m->layers[1].wo.type == t1 &&
                        m->layers[1].wo.packed && !mp->layers[0].wo.packed,
                    "Q4_K / Q5_K / Q6_K attn_output must be repacked by int8 contexts only");
@@ -694,7 +694,7 @@ int main(void) {
 
     /* Qwen3 with K-quant attn_output (Q4_K / Q6_K, and Q5_K): repacked int8 path vs reference, batched vs one by one. */
     set_qwen3(HDK);
-    for (int kq = 1; kq <= 2; kq++) {
+    for (int kq = 1; kq <= 3; kq++) {
         g_kquant = kq;
         build_tensors_seed(77 + (unsigned)kq);
         check_model("qwen3", HDK, 0, kq == 1);

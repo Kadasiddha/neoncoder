@@ -489,6 +489,65 @@ static void check_q41(int rows, int cols, int n, acts_t mode) {
     free(w); free(x); free(xq); free(y8s); free(y8n); free(y8p); free(yfs); free(yfn); free(yfp);
 }
 
+static void check_q41x4(int rows, int cols, int n, acts_t mode) {
+    int nb = cols / 32;
+    size_t ny = (size_t)n * rows;
+    q41_block_t *w = malloc(sizeof(q41_block_t) * (size_t)rows * nb);
+    q41x4_block_t *pk = malloc(q41x4_bytes(rows, cols));
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * nb);
+    float *xs = malloc(sizeof(float) * (size_t)n * nb);
+    float *y8s = malloc(sizeof(float) * ny), *y1 = malloc(sizeof(float) * ny);
+    float *yp = malloc(sizeof(float) * ny), *yt = malloc(sizeof(float) * ny);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        for (int i = 0; i < 16; i++) w[b].qs[i] = (uint8_t)rand();
+        w[b].scale = (__fp16)(1e-3f + (float)(rand() % 100) / 1e4f);
+        w[b].min = (__fp16)(-(float)(rand() % 100) / 1e3f);
+    }
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_sums_neon(x, n, cols, xq, xs);
+    int mid = rows / 2 / 4 * 4;
+    q41x4_repack(w, rows, cols, pk, 0, mid);
+    q41x4_repack(w, rows, cols, pk, mid, rows);
+    q41q8_matmul_scalar(w, rows, cols, xq, n, y8s);
+    const q41x4_block_t *pw = pk;
+    q41x4q8_matmul_multi(1, &pw, &rows, cols, xq, xs, n, &y1, NULL);
+    q41x4q8_matmul_multi(1, &pw, &rows, cols, xq, xs, n, &yp, pool8);
+    for (int t = 0; t < n; t++) {
+        float *y1t = yt + (size_t)t * rows;
+        q41x4q8_matmul_multi(1, &pw, &rows, cols, xq + (size_t)t * nb, xs + (size_t)t * nb, 1, &y1t, pool8);
+    }
+
+    int out = 0;
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            double exact = 0, abs_wx = 0, quant = 0, abs_x = 0;
+            for (int b = 0; b < nb; b++) {
+                const q41_block_t *blk = &w[(size_t)r * nb + b];
+                double abs_w = 0;
+                for (int j = 0; j < 32; j++) {
+                    int q = j < 16 ? (blk->qs[j] & 0x0F) : (blk->qs[j - 16] >> 4);
+                    double wv = q * (double)blk->scale + (double)blk->min;
+                    double xv = x[(size_t)t * cols + b * 32 + j];
+                    exact += wv * xv;
+                    abs_wx += fabs(wv * xv);
+                    abs_w += fabs(wv);
+                    abs_x += fabs(xv) * (15 * fabs((double)blk->scale) + fabs((double)blk->min));
+                }
+                quant += 0.5 * xq[(size_t)t * nb + b].scale * abs_w;
+            }
+            double fb = 2.0 * cols * FLT_EPSILON * (abs_wx + abs_x) + 1e-30;
+            double b8 = quant * (1 + 1e-5) + fb + 2.0 * cols * FLT_EPSILON * quant;
+            size_t i = (size_t)t * rows + r;
+            out += fabs(y1[i] - exact) > b8 || fabs(y1[i] - y8s[i]) > b8;
+        }
+    EXPECT(out == 0, "q41x4 %dx%d n=%d %s: %d outputs outside budget", rows, cols, n, acts_name[mode], out);
+    EXPECT(memcmp(y1, yp, sizeof(float) * ny) == 0 && memcmp(y1, yt, sizeof(float) * ny) == 0,
+           "q41x4 %dx%d n=%d: pooled / token-by-token not bitwise equal", rows, cols, n);
+    free(w); free(pk); free(x); free(xq); free(xs); free(y8s); free(y1); free(yp); free(yt);
+}
+
 /* Scalar Q4_K / Q5_K dequantizers vs fp32 values gguf-py produced (tests/kquant_golden.h), bit for bit. */
 static void check_qk_golden(void) {
     float out[QK_WEIGHTS];
@@ -808,8 +867,11 @@ int main(void) {
 
     const int q4x4shapes[][3] = {{4, 32, 1}, {8, 96, 9}, {36, 160, 8}, {300, 3584, 17}, {512, 3584, 64}, {128, 18944, 3}};
     for (size_t s = 0; s < sizeof(q4x4shapes) / sizeof(q4x4shapes[0]); s++)
-        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+        for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++) {
             check_q4x4(q4x4shapes[s][0], q4x4shapes[s][1], q4x4shapes[s][2], (acts_t)m);
+            check_q41x4(q4x4shapes[s][0], q4x4shapes[s][1], q4x4shapes[s][2], (acts_t)m);
+        }
+    for (int n = 1; n <= 17; n++) check_q41x4(12, 96, n, ACTS_OUTLIERS);
 
     check_q8x4(4, 32, 1);
     check_q8x4(8, 96, 9);

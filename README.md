@@ -91,7 +91,7 @@ server work and are checked against independent references (see
       The GGUF file is memory-mapped; weight blocks are byte-compatible with
       GGUF, so `--precise` reads them straight from the mapping.
 - [x] Repacked int8 kernels (`src/kernels/q4x4.c`, `src/kernels/qkx4.c`):
-      when an int8 context is created, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K matrices are
+      when an int8 context is created, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K matrices are
       repacked in place into a 4-row
       interleaved layout (same size, written into private copies of the file
       pages, so memory still holds one copy). One lane-broadcast `SDOT` then
@@ -302,8 +302,8 @@ float64 NumPy implementation of the model for the forward pass.
 |---|---|---|
 | Q4_0 matmul, fp32 activations | exact double reference from the format spec, error bound derived from fp32 rounding; odd block counts, extreme values, NaN, 1-1000 rows, 1-8 tokens | 256 checks pass; worst error ~1% of the rounding bound |
 | Thread pool | every worker runs exactly once per call (2000 runs x 7 pool sizes), wake-up after sleeping, create/destroy churn, 256-thread clamp; output bitwise identical for every thread count | pass; no data races under ThreadSanitizer |
-| Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K kernels (plain, shared `qxq8_common.h` tiled path, and 4-row repacked), fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs; 1-17 tokens; bitwise identical for every thread count and token by token; K-quant decoding checked bit for bit against `gguf-py` on 50,000 blocks per type; fused `q8` quantization + block sums verified bitwise identical | 1,951 checks pass; int8 error vs exact ~0.4% typical, ~1-2% with outliers; fp32 path ~2e-7 |
-| Model forward pass (`test_model`) | tiny synthetic qwen2 / llama / qwen3 models (incl. Q4_1 embeddings, Q4_K, Q5_K and Q6_K layers) against an independent double-precision implementation; batched vs step/token by token vs thread counts; speculative decoding equals plain greedy; malformed-file errors | 145 checks pass |
+| Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K kernels (plain, shared `qxq8_common.h` tiled path, and 4-row repacked), fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs; 1-17 tokens; bitwise identical for every thread count and token by token; K-quant decoding checked bit for bit against `gguf-py` on 50,000 blocks per type; fused `q8` quantization + block sums verified bitwise identical | 2,021 checks pass; int8 error vs exact ~0.4% typical, ~1-2% with outliers; fp32 path ~2e-7 |
+| Model forward pass (`test_model`) | tiny synthetic qwen2 / llama / qwen3 models (incl. Q4_1 embeddings/layers, Q4_K, Q5_K and Q6_K layers) against an independent double-precision implementation; batched vs step/token by token vs thread counts; speculative decoding equals plain greedy; malformed-file errors | 152 checks pass |
 | Tokenizer (`test_tokenizer`) | ids vs Hugging Face's tokenizer on thousands of strings per model, fuzzed inputs, linear-time scaling on adversarial inputs, concurrent `tok_load` under ThreadSanitizer, single-pass `tok_encode_alloc` | 109 checks pass |
 | Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
 | GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 
+#include "q41.h"
 #include "q4q8.h"
 
 /*
@@ -52,5 +53,22 @@ size_t q8x4_bytes(int rows, int cols);
 void q8x4_repack(const void *src_q8_0, int rows, int cols, q8x4_block_t *dst, int r0, int r1);
 void q8x4q8_matmul_multi(int nmat, const q8x4_block_t *const *w, const int *rows, int cols,
                          const q8_block_t *xq, int n, float *const *y, q4_pool_t *pool);
+
+/*
+ * Q4_1 weights repacked in groups of 4 rows: per group and 32-weight block,
+ * 4 fp16 scales, 4 fp16 mins, and 64 bytes of nibbles in the same layout as Q4_0.
+ */
+typedef struct {
+    __fp16 scale[4];
+    __fp16 min[4];
+    uint8_t qs[64];
+} q41x4_block_t;
+
+_Static_assert(sizeof(q41x4_block_t) == 4 * sizeof(q41_block_t), "q41x4_block_t is 4 Q4_1 blocks");
+
+size_t q41x4_bytes(int rows, int cols);
+void q41x4_repack(const q41_block_t *src, int rows, int cols, q41x4_block_t *dst, int r0, int r1);
+void q41x4q8_matmul_multi(int nmat, const q41x4_block_t *const *w, const int *rows, int cols,
+                          const q8_block_t *xq, const float *xsum, int n, float *const *y, q4_pool_t *pool);
 
 #endif
