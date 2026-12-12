@@ -926,7 +926,8 @@ static void attn_worker(void *arg, int ith, int nth) {
 /*
  * Few tokens (decode): one item = (KV head, chunk) for all its query heads,
  * so each K/V chunk is read once and long contexts spread over all threads.
- * Partials go to part_ms/part_a; attn_merge_worker folds them in chunk order.
+ * When everything fits in one chunk (nch == 1), normalize directly into
+ * c->att; otherwise write partials to part_ms/part_a for attn_merge_worker.
  */
 static void attn_split_worker(void *arg, int ith, int nth) {
     (void)nth;
@@ -954,11 +955,19 @@ static void attn_split_worker(void *arg, int ith, int nth) {
         attn_partial(c, q, len, nq, kc, vc, kvd, hd, scale, p0, p0 + ATTN_CH, sc, pms, pa, kt);
         for (int k = 0; k < nq; k++) {
             if (len[k] <= p0) continue;
-            int gq = (k / group) * m->n_head + h0 + k % group;
-            size_t slot = (size_t)gq * c->attn_chunks + ch;
-            c->part_ms[2 * slot] = pms[2 * k];
-            c->part_ms[2 * slot + 1] = pms[2 * k + 1];
-            memcpy(c->part_a + slot * hd, pa + (size_t)k * hd, sizeof(float) * (size_t)hd);
+            if (nch == 1) {
+                int t = k / group, h = h0 + k % group;
+                float *out = c->att + (size_t)t * m->q_dim + h * hd;
+                float inv = 1.0f / pms[2 * k + 1];
+                for (int i = 0; i < hd; i += 4)
+                    vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(pa + (size_t)k * hd + i), inv));
+            } else {
+                int gq = (k / group) * m->n_head + h0 + k % group;
+                size_t slot = (size_t)gq * c->attn_chunks + ch;
+                c->part_ms[2 * slot] = pms[2 * k];
+                c->part_ms[2 * slot + 1] = pms[2 * k + 1];
+                memcpy(c->part_a + slot * hd, pa + (size_t)k * hd, sizeof(float) * (size_t)hd);
+            }
         }
     }
 }
@@ -1031,8 +1040,10 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
             attn_job_t job = {c, l, n, c->pos, m->n_head / m->n_head_kv, 0};
             atomic_init(&job.next, 0);
             q4_pool_run(c->pool, attn_split_worker, &job);
-            atomic_store(&job.next, 0);
-            q4_pool_run(c->pool, attn_merge_worker, &job);
+            if (c->pos + n > ATTN_CH) {
+                atomic_store(&job.next, 0);
+                q4_pool_run(c->pool, attn_merge_worker, &job);
+            }
         } else {
             /* Group heads per item only when token blocks alone give every thread work. */
             int nblk = (n + ATTN_TB - 1) / ATTN_TB;

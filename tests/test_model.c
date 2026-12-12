@@ -442,15 +442,16 @@ static double rel_rms(const float *a, const double *ref, size_t n) {
     return sqrt(se / ss);
 }
 
-/* All logits for ids, either in one call or one token at a time. */
-static float *run(nc_model_t *m, const int32_t *ids, int n, int threads, int precise, int one_by_one) {
+/* All logits for ids, either in one call or in steps of `step` tokens. */
+static float *run(nc_model_t *m, const int32_t *ids, int n, int threads, int precise, int step) {
     char err[256];
     nc_ctx_t *c = nc_ctx_create(m, CTX, threads, precise, err, sizeof(err));
     float *out = malloc(sizeof(float) * (size_t)n * V);
-    if (one_by_one) {
-        for (int t = 0; t < n; t++) {
-            nc_eval(c, &ids[t], 1, 0);
-            memcpy(out + (size_t)t * V, nc_logits(c), sizeof(float) * V);
+    if (step > 0) {
+        for (int t = 0; t < n; t += step) {
+            int b = n - t < step ? n - t : step;
+            nc_eval(c, ids + t, b, 1);
+            memcpy(out + (size_t)t * V, nc_logits(c), sizeof(float) * (size_t)b * V);
         }
     } else {
         nc_eval(c, ids, n, 1);
@@ -520,6 +521,17 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
                        precise ? "precise" : "int8", threads[ti], obo ? "one token at a time" : "batched");
                 free(o);
             }
+        if (full) {
+            /* Decode split (n <= ATTN_SPLIT) with n > 1 across nch == 1, pos+n == 64, straddling 64, and nch > 1. */
+            const int steps[] = {4, 5};
+            for (int si = 0; si < 2; si++) {
+                float *o = run(precise ? mp : m, ids, N, 4, precise, steps[si]);
+                EXPECT(!memcmp(o, base[precise], sizeof(float) * N * V),
+                       "%s, 4 threads, step=%d: not bitwise equal to batched 4-thread run",
+                       precise ? "precise" : "int8", steps[si]);
+                free(o);
+            }
+        }
     }
 
     if (!full) {
