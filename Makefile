@@ -5,7 +5,7 @@ ARCH ?= -mcpu=native
 CFLAGS ?= -O3 -Wall -Wextra -std=c11 $(ARCH)
 LDFLAGS += -lpthread -lm
 KERNELS = src/kernels/q4_dot_scalar.c src/kernels/q4_dot_neon.c src/kernels/q4_matmul.c src/kernels/q4q8.c src/kernels/q8q8.c src/kernels/q6k.c src/kernels/qk.c src/kernels/q41.c src/kernels/q4x4.c src/kernels/qkx4.c src/kernels/rowmm.c src/pool.c src/gguf.c src/model.c src/tokenizer.c
-HEADERS = src/kernels/q4_dot.h src/kernels/q4_matmul.h src/kernels/q4q8.h src/kernels/q8q8.h src/kernels/q6k.h src/kernels/qk.h src/kernels/q41.h src/kernels/q4x4.h src/kernels/qkx4.h src/kernels/lane_dot.h src/kernels/rowmm.h src/pool.h src/gguf.h src/model.h src/tokenizer.h src/unicode_tables.h
+HEADERS = src/kernels/q4_dot.h src/kernels/q4_matmul.h src/kernels/q4q8.h src/kernels/q8q8.h src/kernels/qxq8_common.h src/kernels/q6k.h src/kernels/qk.h src/kernels/q41.h src/kernels/q4x4.h src/kernels/qkx4.h src/kernels/lane_dot.h src/kernels/rowmm.h src/pool.h src/gguf.h src/model.h src/tokenizer.h src/unicode_tables.h
 BINS = neoncoder bench_matmul bench_q4_matmul bench_model bench_spec test_matmul test_q4q8 test_gguf test_tokenizer test_server test_model gguf_inspect
 
 all: $(BINS)
