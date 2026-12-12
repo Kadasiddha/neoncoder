@@ -28,29 +28,41 @@ void q8_quantize_scalar(const float *x, int n, int cols, q8_block_t *xq) {
     for (int b = 0; b < total; b++) quantize_block_scalar(x + (size_t)b * Q4_BLOCK_WEIGHTS, &xq[b]);
 }
 
+static inline void quantize_block_neon(const float *p, q8_block_t *out, int want_sum, float *sum_out) {
+    float32x4_t v[8];
+    float32x4_t m = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 8; k++) {
+        v[k] = vld1q_f32(p + 4 * k);
+        m = vmaxq_f32(m, vabsq_f32(v[k]));
+    }
+    float scale = vmaxvq_f32(m) / 127.0f;
+    float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+    out->scale = scale;
+    int16x8_t h[4];
+    for (int k = 0; k < 4; k++) {
+        /* vcvtnq rounds to nearest even, matching nearbyintf in the reference. */
+        int32x4_t a = vcvtnq_s32_f32(vmulq_n_f32(v[2 * k], inv));
+        int32x4_t c = vcvtnq_s32_f32(vmulq_n_f32(v[2 * k + 1], inv));
+        h[k] = vcombine_s16(vmovn_s32(a), vmovn_s32(c));
+    }
+    int8x16_t q0 = vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1]));
+    int8x16_t q1 = vcombine_s8(vmovn_s16(h[2]), vmovn_s16(h[3]));
+    vst1q_s8(out->qs, q0);
+    vst1q_s8(out->qs + 16, q1);
+    if (want_sum) {
+        int16x8_t s = vpadalq_s8(vpaddlq_s8(q0), q1);
+        *sum_out = scale * (float)vaddlvq_s16(s);
+    }
+}
+
 void q8_quantize_neon(const float *x, int n, int cols, q8_block_t *xq) {
     int total = n * (cols / Q4_BLOCK_WEIGHTS);
-    for (int b = 0; b < total; b++) {
-        const float *p = x + (size_t)b * Q4_BLOCK_WEIGHTS;
-        float32x4_t v[8];
-        float32x4_t m = vdupq_n_f32(0.0f);
-        for (int k = 0; k < 8; k++) {
-            v[k] = vld1q_f32(p + 4 * k);
-            m = vmaxq_f32(m, vabsq_f32(v[k]));
-        }
-        float scale = vmaxvq_f32(m) / 127.0f;
-        float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
-        xq[b].scale = scale;
-        int16x8_t h[4];
-        for (int k = 0; k < 4; k++) {
-            /* vcvtnq rounds to nearest even, matching nearbyintf in the reference. */
-            int32x4_t a = vcvtnq_s32_f32(vmulq_n_f32(v[2 * k], inv));
-            int32x4_t c = vcvtnq_s32_f32(vmulq_n_f32(v[2 * k + 1], inv));
-            h[k] = vcombine_s16(vmovn_s32(a), vmovn_s32(c));
-        }
-        vst1q_s8(xq[b].qs, vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1])));
-        vst1q_s8(xq[b].qs + 16, vcombine_s8(vmovn_s16(h[2]), vmovn_s16(h[3])));
-    }
+    for (int b = 0; b < total; b++) quantize_block_neon(x + (size_t)b * Q4_BLOCK_WEIGHTS, &xq[b], 0, NULL);
+}
+
+void q8_quantize_sums_neon(const float *x, int n, int cols, q8_block_t *xq, float *xsum) {
+    int total = n * (cols / Q4_BLOCK_WEIGHTS);
+    for (int b = 0; b < total; b++) quantize_block_neon(x + (size_t)b * Q4_BLOCK_WEIGHTS, &xq[b], 1, &xsum[b]);
 }
 
 static float row_dot_scalar(const q4_block_t *row, const q8_block_t *xq, int nblocks) {

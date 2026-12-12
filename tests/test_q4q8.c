@@ -56,12 +56,21 @@ static void check_quantize(acts_t mode) {
     float *x = malloc(sizeof(float) * n * cols);
     q8_block_t *qs = malloc(sizeof(q8_block_t) * n * nb);
     q8_block_t *qn = malloc(sizeof(q8_block_t) * n * nb);
+    q8_block_t *qf = malloc(sizeof(q8_block_t) * n * nb);
+    float *sr = malloc(sizeof(float) * n * nb);
+    float *sf = malloc(sizeof(float) * n * nb);
     q4_block_t dummy;
     fill(&dummy, 1, x, (size_t)n * cols, mode);
     q8_quantize_scalar(x, n, cols, qs);
     q8_quantize_neon(x, n, cols, qn);
+    q8_block_sums(qn, (size_t)n * nb, sr);
+    q8_quantize_sums_neon(x, n, cols, qf, sf);
     EXPECT(memcmp(qs, qn, sizeof(q8_block_t) * n * nb) == 0,
            "quantize %s: scalar and NEON blocks differ", acts_name[mode]);
+    EXPECT(memcmp(qn, qf, sizeof(q8_block_t) * n * nb) == 0,
+           "quantize %s: NEON and fused-sum blocks differ", acts_name[mode]);
+    EXPECT(memcmp(sr, sf, sizeof(float) * n * nb) == 0,
+           "quantize %s: q8_block_sums and fused sums differ", acts_name[mode]);
 
     /* Round-to-nearest: each element is within half a step of its original value. */
     int over = 0;
@@ -72,29 +81,42 @@ static void check_quantize(acts_t mode) {
         }
     EXPECT(over == 0, "quantize %s: %d elements off by more than half a step", acts_name[mode],
            over);
-    free(x); free(qs); free(qn);
+    free(x); free(qs); free(qn); free(qf); free(sr); free(sf);
 }
 
 static void check_special_quantize(void) {
     float x[Q4_BLOCK_WEIGHTS] = {0};
-    q8_block_t a, b;
+    q8_block_t a, b, f;
+    float sr, sf;
     q8_quantize_scalar(x, 1, Q4_BLOCK_WEIGHTS, &a);
     q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    q8_block_sums(&b, 1, &sr);
+    q8_quantize_sums_neon(x, 1, Q4_BLOCK_WEIGHTS, &f, &sf);
     int zeros = a.scale == 0.0f && b.scale == 0.0f;
     for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) zeros &= a.qs[i] == 0 && b.qs[i] == 0;
     EXPECT(zeros, "all-zero block should quantize to scale 0, all zeros");
+    EXPECT(memcmp(&b, &f, sizeof(b)) == 0 && memcmp(&sr, &sf, sizeof(sr)) == 0,
+           "all-zero block: fused quantize/sum differs from reference");
 
     for (int i = 0; i < Q4_BLOCK_WEIGHTS; i++) x[i] = (float)(i - 16) / 16.0f;
     x[5] = 1.0f;
     q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    q8_block_sums(&b, 1, &sr);
+    q8_quantize_sums_neon(x, 1, Q4_BLOCK_WEIGHTS, &f, &sf);
     EXPECT(b.qs[5] == 127 && b.qs[0] == -127, "max element should map to +/-127 (got %d, %d)",
            b.qs[5], b.qs[0]);
+    EXPECT(memcmp(&b, &f, sizeof(b)) == 0 && memcmp(&sr, &sf, sizeof(sr)) == 0,
+           "ramp block: fused quantize/sum differs from reference");
 
     x[9] = NAN;
     q8_quantize_scalar(x, 1, Q4_BLOCK_WEIGHTS, &a);
     q8_quantize_neon(x, 1, Q4_BLOCK_WEIGHTS, &b);
+    q8_block_sums(&b, 1, &sr);
+    q8_quantize_sums_neon(x, 1, Q4_BLOCK_WEIGHTS, &f, &sf);
     EXPECT(isnan(a.scale) && isnan(b.scale), "NaN input should give NaN scale (%g, %g)",
            a.scale, b.scale);
+    EXPECT(isnan(f.scale) && isnan(sf) && memcmp(&b, &f, sizeof(b)) == 0 && memcmp(&sr, &sf, sizeof(sr)) == 0,
+           "NaN block: fused quantize/sum differs from reference");
 }
 
 /*

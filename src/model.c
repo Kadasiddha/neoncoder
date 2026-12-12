@@ -278,6 +278,7 @@ struct nc_ctx {
     float *x, *h, *q, *k, *v, *att, *gate, *up;
     q8_block_t *xq;
     float *xsum;                /* per block of xq: scale * sum(qs), for repacked Q4_K */
+    int xsum_ready;             /* whether xsum matches the current activations in xq */
     float *rope_cos, *rope_sin; /* [n_ctx][head_dim / 2] */
     int attn_q;                 /* max queries per attention item: ATTN_TB * GQA group */
     int attn_chunks;            /* ceil(n_ctx / ATTN_CH) */
@@ -513,7 +514,14 @@ static inline float32x4_t exp_f32_nonpos(float32x4_t x) {
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
     float ss = dot_f32(x, x, n);
     float scale = 1.0f / sqrtf(ss / (float)n + eps);
-    for (int i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
+    float32x4_t s = vdupq_n_f32(scale);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t xv = vld1q_f32(x + i);
+        float32x4_t wv = vld1q_f32(w + i);
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(xv, s), wv));
+    }
+    for (; i < n; i++) out[i] = x[i] * scale * w[i];
 }
 
 /* Dequantizes one embedding row into out. */
@@ -543,6 +551,12 @@ static void embed_row(const nc_weight_t *w, int row, float *out) {
     }
 }
 
+static void quantize_input(nc_ctx_t *c, const float *x, int n, int cols, int need_sums) {
+    if (need_sums) q8_quantize_sums_neon(x, n, cols, c->xq, c->xsum);
+    else q8_quantize_neon(x, n, cols, c->xq);
+    c->xsum_ready = need_sums;
+}
+
 /* Repacked matrices of one type sharing the quantized input in c->xq, in one pool dispatch. */
 static void packed_multi(nc_ctx_t *c, int k, const nc_weight_t *const *w, float *const *y, int n) {
     const void *p[4];
@@ -556,7 +570,10 @@ static void packed_multi(nc_ctx_t *c, int k, const nc_weight_t *const *w, float 
     case GGUF_TYPE_Q4_0: q4x4q8_matmul_multi(k, (const q4x4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
     case GGUF_TYPE_Q8_0: q8x4q8_matmul_multi(k, (const q8x4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
     case GGUF_TYPE_Q4_K:
-        q8_block_sums(c->xq, (size_t)n * (size_t)(cols / 32), c->xsum);
+        if (!c->xsum_ready) {
+            q8_block_sums(c->xq, (size_t)n * (size_t)(cols / 32), c->xsum);
+            c->xsum_ready = 1;
+        }
         q4kx4q8_matmul_multi(k, (const q4kx4_block_t *const *)p, rows, cols, c->xq, c->xsum, n, y, c->pool);
         break;
     default: q6kx4q8_matmul_multi(k, (const q6kx4_block_t *const *)p, rows, cols, c->xq, n, y, c->pool); break;
@@ -581,7 +598,7 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
         else q8f_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         return;
     }
-    if (!quantized) q8_quantize_neon(x, n, w->cols, c->xq);
+    if (!quantized) quantize_input(c, x, n, w->cols, w->packed && w->type == GGUF_TYPE_Q4_K);
     if (w->packed) packed_multi(c, 1, &w, &y, n);
     else if (w->type == GGUF_TYPE_Q4_0) q4q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q6_K) q6k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
@@ -1010,7 +1027,7 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
         const nc_layer_t *L = &m->layers[l];
         for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->x + (size_t)t * d, L->attn_norm, d, m->norm_eps);
         if (!c->precise && same_packed(&L->wq, &L->wk) && same_packed(&L->wq, &L->wv)) {
-            q8_quantize_neon(c->h, n, d, c->xq);
+            quantize_input(c, c->h, n, d, L->wq.type == GGUF_TYPE_Q4_K);
             const nc_weight_t *w3[3] = {&L->wq, &L->wk, &L->wv};
             float *const y3[3] = {c->q, c->k, c->v};
             packed_multi(c, 3, w3, y3, n);
@@ -1073,7 +1090,7 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
             }
         } else {
             if (!c->precise && same_packed(&L->w_gate, &L->w_up)) {
-                q8_quantize_neon(c->h, n, d, c->xq);
+                quantize_input(c, c->h, n, d, L->w_gate.type == GGUF_TYPE_Q4_K);
                 const nc_weight_t *w2[2] = {&L->w_gate, &L->w_up};
                 float *const y2[2] = {c->gate, c->up};
                 packed_multi(c, 2, w2, y2, n);

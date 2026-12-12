@@ -17,6 +17,8 @@ typedef struct {
 /* x is n x cols floats; xq receives n * cols / 32 blocks, row-major. */
 void q8_quantize_scalar(const float *x, int n, int cols, q8_block_t *xq);
 void q8_quantize_neon(const float *x, int n, int cols, q8_block_t *xq);
+/* Same as q8_quantize_neon, also writing scale * sum(qs) per block to xsum. */
+void q8_quantize_sums_neon(const float *x, int n, int cols, q8_block_t *xq, float *xsum);
 
 /* Same shapes as q4_matmul_*, but against pre-quantized activations. */
 void q4q8_matmul_scalar(const q4_block_t *w, int rows, int cols,
