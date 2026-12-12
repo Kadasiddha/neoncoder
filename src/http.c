@@ -58,7 +58,7 @@ int http_parse_head(const char *buf, size_t len, http_req_t *req) {
         if ((unsigned char)t[i] <= 0x20 || (unsigned char)t[i] >= 0x7F) return 400;
     memcpy(req->path, t, pl);
 
-    int headers = 0, te = 0;
+    int headers = 0, te = 0, has_auth = 0;
     for (p = eol + 2; p < end - 2; p = eol + 2) {
         eol = find_crlf(p, end);
         if (++headers > HTTP_MAX_HEADERS) return 431;
@@ -92,6 +92,15 @@ int http_parse_head(const char *buf, size_t len, http_req_t *req) {
             if (vl >= sizeof(req->host)) return 400;
             memcpy(req->host, v, vl);
             req->host[vl] = 0;
+        } else if (ieq(p, nl, "authorization")) {
+            if (has_auth || vl >= sizeof(req->auth)) {
+                req->auth_too_long = 1;
+                req->auth[0] = 0;
+            } else {
+                memcpy(req->auth, v, vl);
+                req->auth[vl] = 0;
+            }
+            has_auth = 1;
         } else if (ieq(p, nl, "content-type")) {
             const char *semi = memchr(v, ';', vl);
             size_t tl2 = semi ? (size_t)(semi - v) : vl;
@@ -125,6 +134,7 @@ const char *http_reason(int status) {
     case 100: return "Continue";
     case 200: return "OK";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";

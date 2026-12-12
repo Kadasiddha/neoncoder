@@ -29,8 +29,8 @@ def check(cond, msg):
         print("FAIL:", msg)
 
 
-def start_server():
-    proc = subprocess.Popen([BIN, "serve", "-m", MODEL, "--port", "0", "-t", THREADS],
+def start_server(extra_args=()):
+    proc = subprocess.Popen([BIN, "serve", "-m", MODEL, "--port", "0", "-t", THREADS, *extra_args],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     logs = []
     ready = threading.Event()
@@ -216,8 +216,8 @@ try:
           f"unicode stream: {streamed!r} vs {resp['choices'][0]['message']['content']!r}")
 
     # --- errors
-    def expect_error(status, method, path, body=None, raw=None, headers=None, what=""):
-        st, ct, data = request(method, path, body=body, raw=raw, headers=headers)
+    def expect_error(status, method, path, body=None, raw=None, headers=None, what="", port=None):
+        st, ct, data = request(method, path, body=body, raw=raw, headers=headers, port=port)
         ok = st == status
         try:
             ok = ok and "message" in json.loads(data)["error"]
@@ -233,12 +233,46 @@ try:
     expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function"}]}, what="tools")
     expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "n": 2}, what="n=2")
     expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": "hot"}, what="bad temperature")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "model": 123}, what="bad model")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "stream_options": "bad"}, what="stream_options bad")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "stream_options": {"include_usage": "yes"}}, what="stream_options.include_usage bad")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "presence_penalty": 0.5}, what="presence_penalty")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "frequency_penalty": -0.1}, what="frequency_penalty")
+    expect_error(400, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "logit_bias": {"1": 1}}, what="logit_bias")
+    expect_error(400, "POST", "/v1/completions", {"prompt": "x", "best_of": 2}, what="best_of=2")
+    expect_error(400, "POST", "/v1/completions", {"prompt": "x", "echo": True}, what="echo=true")
+    expect_error(400, "POST", "/v1/completions", {"prompt": "x", "suffix": "x"}, what="suffix")
     expect_error(400, "POST", "/v1/completions", {"prompt": ["a", "b"]}, what="multiple prompts")
     expect_error(400, "POST", "/v1/completions", {"prompt": "word " * 5000, "max_tokens": 1}, what="prompt longer than context")
     expect_error(404, "GET", "/v1/nope", what="unknown path")
     expect_error(405, "GET", "/v1/chat/completions", what="GET on chat")
     expect_error(415, "POST", "/v1/completions", raw=b'{"prompt":"x"}', headers={"Content-Type": "text/plain"}, what="wrong content type")
     expect_error(403, "GET", "/v1/models", headers={"Host": "evil.example:8080"}, what="DNS-rebinding Host")
+
+    st, noop_resp = post("/v1/completions", {"prompt": "int main(", "model": "alias", "temperature": 0, "max_tokens": 2,
+                                             "presence_penalty": 0, "frequency_penalty": 0.0, "logit_bias": {},
+                                             "best_of": 1, "echo": False, "suffix": "", "stream_options": None})
+    check(st == 200, f"no-op OpenAI params accepted: {st} {noop_resp}")
+
+    # --- --api-key auth
+    auth_srv, auth_port, _ = start_server(["--api-key", "secret"])
+    try:
+        st, _, data = request("GET", "/health", port=auth_port)
+        check(st == 200 and json.loads(data) == {"status": "ok"}, f"--api-key /health: {st} {data!r}")
+        expect_error(401, "GET", "/v1/models", port=auth_port, what="--api-key missing auth")
+        expect_error(401, "GET", "/v1/models", headers={"Authorization": "Bearer wrong"}, port=auth_port, what="--api-key wrong key")
+        expect_error(401, "GET", "/v1/models", headers={"Authorization": "Basic c2VjcmV0"}, port=auth_port, what="--api-key wrong scheme")
+        expect_error(401, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, port=auth_port, what="--api-key POST without auth")
+        st, _, data = request("GET", "/v1/models", headers={"Authorization": "Bearer secret"}, port=auth_port)
+        check(st == 200 and json.loads(data)["object"] == "list", f"--api-key /v1/models authorized: {st} {data!r}")
+    finally:
+        auth_srv.send_signal(signal.SIGINT)
+        try:
+            auth_rc = auth_srv.wait(15)
+        except subprocess.TimeoutExpired:
+            auth_srv.kill()
+            auth_rc = -1
+    check(auth_rc == 0, f"--api-key server exit code: {auth_rc}")
 
 
     def raw_exchange(payload, read=True):

@@ -11,11 +11,13 @@ typedef struct {
     char method[8];
     char path[512]; /* without query string */
     char host[256];
+    char auth[512];
     size_t head_len;       /* bytes up to and including the blank line */
     size_t content_length; /* 0 when absent */
     int has_length;
     int expect_continue;
     int json;              /* Content-Type is application/json */
+    int auth_too_long;
 } http_req_t;
 
 /*

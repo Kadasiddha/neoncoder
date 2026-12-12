@@ -226,6 +226,26 @@ static void check_http(void) {
         EXPECT(http_host_is_loopback(loop_ok[i]), "loopback host rejected: %s", loop_ok[i]);
     for (size_t i = 0; i < sizeof(loop_bad) / sizeof(*loop_bad); i++)
         EXPECT(!http_host_is_loopback(loop_bad[i]), "non-loopback host accepted: '%s'", loop_bad[i]);
+
+    EXPECT(!strcmp(http_reason(401), "Unauthorized"), "http_reason(401)");
+    EXPECT(head("GET /v1/models HTTP/1.1\r\n\r\n", &r) == 1 && !r.auth[0] && !r.auth_too_long, "no Authorization header");
+    EXPECT(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer secret-123\r\n\r\n", &r) == 1 &&
+               !strcmp(r.auth, "Bearer secret-123") && !r.auth_too_long,
+           "Authorization Bearer header parsed");
+    EXPECT(head("GET /v1/models HTTP/1.1\r\nauthorization:   Bearer abc  \r\n\r\n", &r) == 1 &&
+               !strcmp(r.auth, "Bearer abc") && !r.auth_too_long,
+           "case-insensitive Authorization trimmed");
+    EXPECT(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n", &r) == 1 &&
+               r.auth_too_long && !r.auth[0],
+           "duplicate Authorization flagged");
+    char long_auth[sizeof(r.auth) + 64];
+    size_t pos = 0;
+    memcpy(long_auth, "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer ", 47);
+    pos = 47;
+    memset(long_auth + pos, 'x', sizeof(r.auth));
+    pos += sizeof(r.auth);
+    memcpy(long_auth + pos, "\r\n\r\n", 5);
+    EXPECT(head(long_auth, &r) == 1 && r.auth_too_long && !r.auth[0], "oversized Authorization flagged, not 400");
 }
 
 /* Random damage to valid inputs: parsers must never crash or read out of bounds (run under ASan). */

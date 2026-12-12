@@ -40,7 +40,7 @@ static void print_version(void) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf -p prompt [options]\n"
-            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise] [--no-think]\n"
+            "       %s serve -m model.gguf [--host ADDR] [--port N] [-t N] [-c N] [--precise] [--no-think] [--api-key KEY]\n"
             "       %s --version\n"
             "  -m PATH      GGUF model (qwen2, llama or glm4 architecture)\n"
             "  -p TEXT      prompt (use -f to read it from a file)\n"

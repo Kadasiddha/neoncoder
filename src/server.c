@@ -43,6 +43,7 @@ typedef struct {
     nc_ctx_t *ctx;
     nc_sampler_t *sampler;
     int n_ctx, loopback, no_think;
+    const char *api_key;
     char model_id[128];
     int32_t *cache; /* tokens whose K/V are in ctx, in order */
     int n_cache;
@@ -151,6 +152,11 @@ static int parse_params(const json_t *body, int default_no_think, params_t *p, c
         snprintf(err, errlen, "'top_p' must be greater than 0");
         return 0;
     }
+    const json_t *mod = json_get(body, "model");
+    if (mod && mod->type != JSON_NULL && mod->type != JSON_STRING) {
+        snprintf(err, errlen, "'model' must be a string");
+        return 0;
+    }
     const json_t *v = json_get(body, "stream");
     if (v && v->type != JSON_NULL && v->type != JSON_BOOL) {
         snprintf(err, errlen, "'stream' must be a boolean");
@@ -158,8 +164,20 @@ static int parse_params(const json_t *body, int default_no_think, params_t *p, c
     }
     p->stream = v && v->type == JSON_BOOL && v->boolean;
     const json_t *so = json_get(body, "stream_options");
-    const json_t *iu = json_get(so, "include_usage");
-    p->include_usage = iu && iu->type == JSON_BOOL && iu->boolean;
+    if (so && so->type != JSON_NULL) {
+        if (so->type != JSON_OBJECT) {
+            snprintf(err, errlen, "'stream_options' must be an object");
+            return 0;
+        }
+        const json_t *iu = json_get(so, "include_usage");
+        if (iu && iu->type != JSON_NULL) {
+            if (iu->type != JSON_BOOL) {
+                snprintf(err, errlen, "'stream_options.include_usage' must be a boolean");
+                return 0;
+            }
+            p->include_usage = iu->boolean;
+        }
+    }
 
     const json_t *stop = json_get(body, "stop");
     if (stop && stop->type == JSON_STRING) {
@@ -204,6 +222,34 @@ static int parse_params(const json_t *body, int default_no_think, params_t *p, c
     const json_t *rft = json_get(rf, "type");
     if (rf && rf->type != JSON_NULL && !(rft && rft->type == JSON_STRING && !strcmp(rft->str, "text"))) {
         snprintf(err, errlen, "'response_format' other than text is not supported");
+        return 0;
+    }
+    const char *penalties[] = {"presence_penalty", "frequency_penalty"};
+    for (size_t i = 0; i < sizeof(penalties) / sizeof(*penalties); i++) {
+        const json_t *pv = json_get(body, penalties[i]);
+        if (pv && pv->type != JSON_NULL && (pv->type != JSON_NUMBER || pv->number != 0.0)) {
+            snprintf(err, errlen, "'%s' other than 0 is not supported", penalties[i]);
+            return 0;
+        }
+    }
+    const json_t *lb = json_get(body, "logit_bias");
+    if (lb && lb->type != JSON_NULL && (lb->type != JSON_OBJECT || lb->count != 0)) {
+        snprintf(err, errlen, "'logit_bias' is not supported");
+        return 0;
+    }
+    const json_t *bo = json_get(body, "best_of");
+    if (bo && bo->type != JSON_NULL && (bo->type != JSON_NUMBER || bo->number != 1.0)) {
+        snprintf(err, errlen, "only best_of=1 is supported");
+        return 0;
+    }
+    const json_t *ec = json_get(body, "echo");
+    if (ec && ec->type != JSON_NULL && (ec->type != JSON_BOOL || ec->boolean)) {
+        snprintf(err, errlen, "'echo' is not supported");
+        return 0;
+    }
+    const json_t *sf = json_get(body, "suffix");
+    if (sf && sf->type != JSON_NULL && (sf->type != JSON_STRING || sf->len != 0)) {
+        snprintf(err, errlen, "'suffix' is not supported");
         return 0;
     }
     const json_t *ctk = json_get(body, "chat_template_kwargs");
@@ -603,6 +649,28 @@ static int read_more(int fd, char *buf, size_t cap, size_t *got, double deadline
     return -2;
 }
 
+static int check_bearer_auth(const http_req_t *req, const char *api_key) {
+    if (req->auth_too_long) return 0;
+    const char *a = req->auth;
+    if ((a[0] != 'B' && a[0] != 'b') || (a[1] != 'e' && a[1] != 'E') ||
+        (a[2] != 'a' && a[2] != 'A') || (a[3] != 'r' && a[3] != 'R') ||
+        (a[4] != 'e' && a[4] != 'E') || (a[5] != 'r' && a[5] != 'R') ||
+        a[6] != ' ') {
+        return 0;
+    }
+    const char *tok = a + 7;
+    while (*tok == ' ') tok++;
+    size_t tlen = strlen(tok);
+    size_t klen = strlen(api_key);
+    /* Fixed-work comparison up to klen without reading past tok's NUL. */
+    volatile unsigned char diff = (unsigned char)(tlen != klen);
+    for (size_t i = 0, j = 0; i < klen; i++) {
+        unsigned char tc = j < tlen ? (unsigned char)tok[j++] : 0;
+        diff |= tc ^ (unsigned char)api_key[i];
+    }
+    return diff == 0;
+}
+
 static void handle_connection(server_t *s, int fd) {
     double t0 = now_sec(), deadline = t0 + REQUEST_DEADLINE_SEC;
     char *buf = s->buf;
@@ -627,6 +695,10 @@ static void handle_connection(server_t *s, int fd) {
         return;
     }
     int is_get = !strcmp(req.method, "GET"), is_post = !strcmp(req.method, "POST");
+    if (s->api_key && !(is_get && !strcmp(req.path, "/health")) && !check_bearer_auth(&req, s->api_key)) {
+        send_error(fd, 401, "invalid or missing API key");
+        return;
+    }
     const char *path = req.path;
     if (!strncmp(path, "/v1/", 4)) path += 3;
 
@@ -717,12 +789,13 @@ static void linger_close(int fd) {
 static void serve_usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s serve -m model.gguf [options]\n"
-            "  --host ADDR  address to listen on (default 127.0.0.1; anything else exposes the model on your network)\n"
-            "  --port N     port (default 8080; 0 picks a free one)\n"
-            "  -t N         threads\n"
-            "  -c N         context size (default 4096)\n"
-            "  --precise    fp32 activations in every matmul\n"
-            "  --no-think   default Qwen3 thinking off (overridable via enable_thinking)\n"
+            "  --host ADDR     address to listen on (default 127.0.0.1; anything else exposes the model on your network)\n"
+            "  --port N        port (default 8080; 0 picks a free one)\n"
+            "  -t N            threads\n"
+            "  -c N            context size (default 4096)\n"
+            "  --precise       fp32 activations in every matmul\n"
+            "  --no-think      default Qwen3 thinking off (overridable via enable_thinking)\n"
+            "  --api-key KEY   require Authorization: Bearer KEY on /v1/* endpoints\n"
             "Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health\n",
             argv0);
 }
@@ -739,7 +812,7 @@ int nc_default_threads(void) {
 }
 
 int serve_main(int argc, char **argv) {
-    const char *model_path = NULL, *host = "127.0.0.1";
+    const char *model_path = NULL, *host = "127.0.0.1", *api_key = NULL;
     int port = 8080, n_threads = 0, n_ctx = 4096, precise = 0, no_think = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -751,12 +824,13 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(a, "-c") && more) n_ctx = atoi(argv[++i]);
         else if (!strcmp(a, "--precise")) precise = 1;
         else if (!strcmp(a, "--no-think")) no_think = 1;
+        else if (!strcmp(a, "--api-key") && more) api_key = argv[++i];
         else {
             serve_usage("neoncoder");
             return 2;
         }
     }
-    if (!model_path || port < 0 || port > 65535 || n_ctx < 16) {
+    if (!model_path || port < 0 || port > 65535 || n_ctx < 16 || (api_key && !api_key[0])) {
         serve_usage("neoncoder");
         return 2;
     }
@@ -780,6 +854,7 @@ int serve_main(int argc, char **argv) {
     }
     s.n_ctx = n_ctx;
     s.no_think = no_think;
+    s.api_key = api_key;
     s.n_stop = chat_stop_ids(s.tok, s.stop_ids, 8);
     s.fmt = chat_format(s.m->gguf);
     gguf_str_t name;
@@ -842,8 +917,8 @@ int serve_main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s%s\n", s.model_id, n_threads, n_ctx,
-            precise ? ", precise" : "", no_think ? ", no-think" : "");
+    fprintf(stderr, "neoncoder serve: model \"%s\", %d threads, context %d%s%s%s\n", s.model_id, n_threads, n_ctx,
+            precise ? ", precise" : "", no_think ? ", no-think" : "", api_key ? ", api-key" : "");
     fprintf(stderr, "neoncoder serve: listening on http://%s%s%s:%d/v1 (one request at a time; Ctrl-C to stop)\n",
             ss.ss_family == AF_INET6 ? "[" : "", addr, ss.ss_family == AF_INET6 ? "]" : "", bound_port);
     if (!s.loopback) fprintf(stderr, "neoncoder serve: warning: not bound to loopback; anyone who can reach this address can use the model\n");
