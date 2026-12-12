@@ -29,32 +29,44 @@ def check(cond, msg):
         print("FAIL:", msg)
 
 
-server = subprocess.Popen([BIN, "serve", "-m", MODEL, "--port", "0", "-t", THREADS],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-log_lines = []
-port_found = threading.Event()
-PORT = None
+def start_server():
+    proc = subprocess.Popen([BIN, "serve", "-m", MODEL, "--port", "0", "-t", THREADS],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    logs = []
+    ready = threading.Event()
+    port_box = [None]
+
+    def pump():
+        for line in proc.stderr:
+            logs.append(line.rstrip("\n"))
+            m = re.search(r"listening on http://[^ ]*:(\d+)/v1", line)
+            if m:
+                port_box[0] = int(m.group(1))
+                ready.set()
+
+    threading.Thread(target=pump, daemon=True).start()
+    if not ready.wait(60):
+        print("server did not start:\n" + "\n".join(logs))
+        proc.kill()
+        sys.exit(1)
+    return proc, port_box[0], logs
 
 
-def pump():
-    global PORT
-    for line in server.stderr:
-        log_lines.append(line.rstrip("\n"))
-        m = re.search(r"listening on http://[^ ]*:(\d+)/v1", line)
-        if m:
-            PORT = int(m.group(1))
-            port_found.set()
+server, PORT, log_lines = start_server()
 
 
-threading.Thread(target=pump, daemon=True).start()
-if not port_found.wait(60):
-    print("server did not start:\n" + "\n".join(log_lines))
-    server.kill()
-    sys.exit(1)
+def last_reused(since, logs=log_lines):
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        vals = [int(m.group(1)) for l in logs[since:] for m in [re.search(r"\((\d+) reused\)", l)] if m]
+        if vals:
+            return vals[-1]
+        time.sleep(0.02)
+    return None
 
 
-def request(method, path, body=None, headers=None, raw=None):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+def request(method, path, body=None, headers=None, raw=None, port=None):
+    c = http.client.HTTPConnection("127.0.0.1", port or PORT, timeout=120)
     h = {"Content-Type": "application/json"}
     h.update(headers or {})
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
@@ -65,8 +77,8 @@ def request(method, path, body=None, headers=None, raw=None):
     return out
 
 
-def post(path, body):
-    st, ct, data = request("POST", path, body)
+def post(path, body, port=None):
+    st, ct, data = request("POST", path, body, port=port)
     return st, json.loads(data)
 
 
@@ -126,9 +138,53 @@ try:
                            {"role": "user", "content": "Now add a docstring."}], "temperature": 0, "max_tokens": 16}
     n_logs = len(log_lines)
     st, resp = post("/v1/chat/completions", follow)
-    time.sleep(0.2)
-    reused = [int(m.group(1)) for l in log_lines[n_logs:] for m in [re.search(r"\((\d+) reused\)", l)] if m]
-    check(st == 200 and reused and reused[-1] > 0, f"multi-turn request should reuse cached prefix: {log_lines[n_logs:]}")
+    reused_follow = last_reused(n_logs)
+    follow_prompt_tokens = resp["usage"]["prompt_tokens"]
+    check(st == 200 and reused_follow is not None and reused_follow > 0,
+          f"multi-turn request should reuse cached prefix: {log_lines[n_logs:]}")
+
+    # --- branched multi-turn: shares turns 1-2 with `follow`, diverges before the end of the cached tokens
+    branch = {"messages": [{"role": "user", "content": Q}, {"role": "assistant", "content": content},
+                           {"role": "user", "content": "Now add type hints."}], "temperature": 0, "max_tokens": 24}
+    n_logs = len(log_lines)
+    st, branch_resp = post("/v1/chat/completions", branch)
+    reused_branch = last_reused(n_logs)
+    check(st == 200 and reused_branch is not None and 0 < reused_branch < follow_prompt_tokens,
+          f"branched multi-turn should reuse shared prefix: reused={reused_branch}, follow_prompt={follow_prompt_tokens}")
+    cold_srv, cold_port, cold_logs = start_server()
+    try:
+        st_cold, cold_resp = post("/v1/chat/completions", branch, port=cold_port)
+        reused_cold = last_reused(0, logs=cold_logs)
+    finally:
+        cold_srv.send_signal(signal.SIGINT)
+        try:
+            cold_rc = cold_srv.wait(15)
+        except subprocess.TimeoutExpired:
+            cold_srv.kill()
+            cold_rc = -1
+    check(st_cold == 200 and reused_cold == 0 and cold_rc == 0,
+          f"cold server branch run: st={st_cold}, reused={reused_cold}, rc={cold_rc}")
+    check(branch_resp["choices"][0]["message"]["content"] == cold_resp["choices"][0]["message"]["content"],
+          f"branched multi-turn differs from cold server:\n--- cached\n{branch_resp['choices'][0]['message']['content']!r}\n--- cold\n{cold_resp['choices'][0]['message']['content']!r}")
+
+    # --- exact repeat (n == s->n_cache): max_tokens=1 leaves s->n_cache == n, so repeating reuses n - 1 tokens
+    exact = {"prompt": "def binary_search(arr, target):", "temperature": 0, "max_tokens": 1}
+    expected_one = cli(["-p", exact["prompt"], "-n", "1"])
+    st, r1 = post("/v1/completions", exact)
+    check(st == 200 and r1["usage"]["completion_tokens"] == 1 and r1["choices"][0]["text"] == expected_one,
+          f"exact-repeat warmup: {r1} vs {expected_one!r}")
+    n_logs = len(log_lines)
+    st, r2 = post("/v1/completions", exact)
+    reused_exact = last_reused(n_logs)
+    n_tok = r2["usage"]["prompt_tokens"]
+    check(st == 200 and n_tok > 1 and reused_exact == n_tok - 1 and r2["choices"][0]["text"] == r1["choices"][0]["text"],
+          f"exact repeat (n == s->n_cache): st={st}, reused={reused_exact}, prompt_tokens={n_tok}, text={r2['choices'][0]['text']!r} vs {r1['choices'][0]['text']!r}")
+    n_logs = len(log_lines)
+    st, r3 = post("/v1/completions", {"prompt": exact["prompt"], "temperature": 0, "max_tokens": 16})
+    reused_exact16 = last_reused(n_logs)
+    expected_16 = cli(["-p", exact["prompt"], "-n", "16"])
+    check(st == 200 and reused_exact16 == n_tok - 1 and r3["choices"][0]["text"] == expected_16,
+          f"exact repeat multi-step: st={st}, reused={reused_exact16}, text={r3['choices'][0]['text']!r} vs {expected_16!r}")
 
     # --- completions vs CLI raw prompt, and stop sequences
     P = "def fibonacci(n):"

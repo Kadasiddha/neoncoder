@@ -286,22 +286,28 @@ static int find_bytes(const char *h, size_t hn, size_t from, const char *n, size
 }
 
 static int eval_prompt(server_t *s, const int32_t *ids, int n, int *reused) {
-    *reused = 0;
-    /* Reuse the cached K/V when the new prompt strictly extends what is already evaluated. */
-    if (s->n_cache > 0 && n > s->n_cache && nc_pos(s->ctx) == s->n_cache &&
-        !memcmp(ids, s->cache, sizeof(int32_t) * (size_t)s->n_cache)) {
-        *reused = s->n_cache;
-    } else {
-        nc_reset(s->ctx);
-        s->n_cache = 0;
+    int keep = 0;
+    if (nc_pos(s->ctx) == s->n_cache) {
+        /* Always evaluate at least one token so logits are populated for the prompt's end. */
+        int limit = s->n_cache < n - 1 ? s->n_cache : n - 1;
+        while (keep < limit && ids[keep] == s->cache[keep]) keep++;
     }
-    if (nc_eval(s->ctx, ids + *reused, n - *reused, 0)) {
+    if (keep == 0) {
         nc_reset(s->ctx);
         s->n_cache = 0;
+    } else if (keep < s->n_cache) {
+        nc_truncate(s->ctx, keep);
+        s->n_cache = keep;
+    }
+    if (nc_eval(s->ctx, ids + keep, n - keep, 0)) {
+        nc_reset(s->ctx);
+        s->n_cache = 0;
+        *reused = 0;
         return -1;
     }
-    memcpy(s->cache + *reused, ids + *reused, sizeof(int32_t) * (size_t)(n - *reused));
+    memcpy(s->cache + keep, ids + keep, sizeof(int32_t) * (size_t)(n - keep));
     s->n_cache = n;
+    *reused = keep;
     return 0;
 }
 
