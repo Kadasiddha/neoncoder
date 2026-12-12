@@ -420,3 +420,309 @@ void q5k8_matmul_neon(const q5k_block_t *w, int rows, int cols, const q8_block_t
               tile8_q5k8, tile4_q5k8))
         q5k8_matmul_scalar(w, rows, cols, xq, n, y);
 }
+
+/* ---- Q2_K and Q3_K ------------------------------------------------------ */
+
+static void unpack_q2k(const q2k_block_t *b, uint8_t q[QK_WEIGHTS]) {
+    for (int half = 0; half < 2; half++) {
+        const uint8_t *qs = b->qs + 32 * half;
+        for (int qr = 0; qr < 4; qr++) {
+            int sh = 2 * qr;
+            for (int l = 0; l < 32; l++) q[128 * half + 32 * qr + l] = (qs[l] >> sh) & 3;
+        }
+    }
+}
+
+void q2k_dequant_row(const q2k_block_t *row, int cols, float *out) {
+    uint8_t q[QK_WEIGHTS];
+    for (int b = 0; b < cols / QK_WEIGHTS; b++) {
+        const q2k_block_t *blk = &row[b];
+        float d = (float)blk->d, dmin = (float)blk->dmin;
+        unpack_q2k(blk, q);
+        for (int j = 0; j < 16; j++) {
+            float ds = d * (float)(blk->scales[j] & 0x0F);
+            float dm = dmin * (float)(blk->scales[j] >> 4);
+            for (int i = 0; i < 16; i++) {
+                float p = ds * (float)q[16 * j + i];
+                out[(size_t)b * QK_WEIGHTS + 16 * j + i] = p - dm;
+            }
+        }
+    }
+}
+
+void q2kf_matmul_scalar(const q2k_block_t *w, int rows, int cols, const float *x, int n, float *y) {
+    int nb = cols / QK_WEIGHTS;
+    float buf[QK_WEIGHTS];
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            float sum = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                q2k_dequant_row(&w[(size_t)r * nb + b], QK_WEIGHTS, buf);
+                for (int i = 0; i < QK_WEIGHTS; i++) sum += buf[i] * x[(size_t)t * cols + b * QK_WEIGHTS + i];
+            }
+            y[(size_t)t * rows + r] = sum;
+        }
+}
+
+void q2k8_matmul_scalar(const q2k_block_t *w, int rows, int cols, const q8_block_t *xq, int n, float *y) {
+    int nb = cols / QK_WEIGHTS, n32 = cols / 32;
+    uint8_t q[QK_WEIGHTS];
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            float sum = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const q2k_block_t *blk = &w[(size_t)r * nb + b];
+                float d = (float)blk->d, dmin = (float)blk->dmin;
+                unpack_q2k(blk, q);
+                for (int j = 0; j < 16; j++) {
+                    const q8_block_t *a = &xq[(size_t)t * n32 + b * 8 + (j >> 1)];
+                    int off = (j & 1) * 16;
+                    int32_t sqa = 0, sa = 0;
+                    for (int i = 0; i < 16; i++) {
+                        sqa += q[16 * j + i] * a->qs[off + i];
+                        sa += a->qs[off + i];
+                    }
+                    uint8_t sc = blk->scales[j] & 0x0F, m = blk->scales[j] >> 4;
+                    sum += a->scale * (d * (float)(sc * sqa) - dmin * (float)(m * sa));
+                }
+            }
+            y[(size_t)t * rows + r] = sum;
+        }
+}
+
+static void unpack_q3k_scales(const uint8_t scales[12], int8_t sc[16]) {
+    uint32_t u0, u1, u2;
+    memcpy(&u0, scales, 4);
+    memcpy(&u1, scales + 4, 4);
+    memcpy(&u2, scales + 8, 4);
+    uint32_t aux[4];
+    aux[0] = (u0 & 0x0F0F0F0Fu) | ((u2 & 0x03030303u) << 4);
+    aux[1] = (u1 & 0x0F0F0F0Fu) | (((u2 >> 2) & 0x03030303u) << 4);
+    aux[2] = ((u0 >> 4) & 0x0F0F0F0Fu) | (((u2 >> 4) & 0x03030303u) << 4);
+    aux[3] = ((u1 >> 4) & 0x0F0F0F0Fu) | (((u2 >> 6) & 0x03030303u) << 4);
+    uint8_t tmp[16];
+    memcpy(tmp, aux, 16);
+    for (int j = 0; j < 16; j++) sc[j] = (int8_t)((int)tmp[j] - 32);
+}
+
+static void unpack_q3k(const q3k_block_t *b, int8_t q[QK_WEIGHTS]) {
+    for (int half = 0; half < 2; half++) {
+        const uint8_t *qs = b->qs + 32 * half;
+        for (int qr = 0; qr < 4; qr++) {
+            int sh = 2 * qr;
+            uint8_t hbit = (uint8_t)(1u << (4 * half + qr));
+            for (int l = 0; l < 32; l++) {
+                int q2 = (qs[l] >> sh) & 3;
+                int sub = (b->hmask[l] & hbit) ? 0 : 4;
+                q[128 * half + 32 * qr + l] = (int8_t)(q2 - sub);
+            }
+        }
+    }
+}
+
+void q3k_dequant_row(const q3k_block_t *row, int cols, float *out) {
+    int8_t q[QK_WEIGHTS], sc[16];
+    for (int b = 0; b < cols / QK_WEIGHTS; b++) {
+        const q3k_block_t *blk = &row[b];
+        float d = (float)blk->d;
+        unpack_q3k_scales(blk->scales, sc);
+        unpack_q3k(blk, q);
+        for (int j = 0; j < 16; j++) {
+            float ds = d * (float)sc[j];
+            for (int i = 0; i < 16; i++) out[(size_t)b * QK_WEIGHTS + 16 * j + i] = ds * (float)q[16 * j + i];
+        }
+    }
+}
+
+void q3kf_matmul_scalar(const q3k_block_t *w, int rows, int cols, const float *x, int n, float *y) {
+    int nb = cols / QK_WEIGHTS;
+    float buf[QK_WEIGHTS];
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            float sum = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                q3k_dequant_row(&w[(size_t)r * nb + b], QK_WEIGHTS, buf);
+                for (int i = 0; i < QK_WEIGHTS; i++) sum += buf[i] * x[(size_t)t * cols + b * QK_WEIGHTS + i];
+            }
+            y[(size_t)t * rows + r] = sum;
+        }
+}
+
+void q3k8_matmul_scalar(const q3k_block_t *w, int rows, int cols, const q8_block_t *xq, int n, float *y) {
+    int nb = cols / QK_WEIGHTS, n32 = cols / 32;
+    int8_t q[QK_WEIGHTS], sc[16];
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < rows; r++) {
+            float sum = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const q3k_block_t *blk = &w[(size_t)r * nb + b];
+                float d = (float)blk->d;
+                unpack_q3k_scales(blk->scales, sc);
+                unpack_q3k(blk, q);
+                for (int j = 0; j < 16; j++) {
+                    const q8_block_t *a = &xq[(size_t)t * n32 + b * 8 + (j >> 1)];
+                    int off = (j & 1) * 16;
+                    int32_t sqa = 0;
+                    for (int i = 0; i < 16; i++) sqa += q[16 * j + i] * a->qs[off + i];
+                    sum += a->scale * d * (float)((int32_t)sc[j] * sqa);
+                }
+            }
+            y[(size_t)t * rows + r] = sum;
+        }
+}
+
+/* NEON Q2_K / Q3_K */
+
+ALWAYS_INLINE void unpack_q2k_neon(const q2k_block_t *b, int8x16_t q[16]) {
+    const uint8x16_t m2 = vdupq_n_u8(3);
+    for (int half = 0; half < 2; half++) {
+        uint8x16_t v0 = vld1q_u8(b->qs + 32 * half);
+        uint8x16_t v1 = vld1q_u8(b->qs + 32 * half + 16);
+        for (int qr = 0; qr < 4; qr++) {
+            q[8 * half + 2 * qr] = vreinterpretq_s8_u8(vandq_u8(v0, m2));
+            q[8 * half + 2 * qr + 1] = vreinterpretq_s8_u8(vandq_u8(v1, m2));
+            v0 = vshrq_n_u8(v0, 2);
+            v1 = vshrq_n_u8(v1, 2);
+        }
+    }
+}
+
+ALWAYS_INLINE void unpack_q3k_neon(const q3k_block_t *b, int8x16_t q[16]) {
+    const uint8x16_t m2 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+    const int8x16_t four = vdupq_n_s8(4);
+    uint8x16_t h0 = vld1q_u8(b->hmask);
+    uint8x16_t h1 = vld1q_u8(b->hmask + 16);
+    for (int half = 0; half < 2; half++) {
+        uint8x16_t v0 = vld1q_u8(b->qs + 32 * half);
+        uint8x16_t v1 = vld1q_u8(b->qs + 32 * half + 16);
+        for (int qr = 0; qr < 4; qr++) {
+            int8x16_t q0 = vreinterpretq_s8_u8(vandq_u8(v0, m2));
+            int8x16_t q1 = vreinterpretq_s8_u8(vandq_u8(v1, m2));
+            /* Clear bit -> subtract 4; set bit -> subtract 0. */
+            int8x16_t s0 = vsubq_s8(four, vreinterpretq_s8_u8(vshlq_n_u8(vandq_u8(h0, one), 2)));
+            int8x16_t s1 = vsubq_s8(four, vreinterpretq_s8_u8(vshlq_n_u8(vandq_u8(h1, one), 2)));
+            q[8 * half + 2 * qr] = vsubq_s8(q0, s0);
+            q[8 * half + 2 * qr + 1] = vsubq_s8(q1, s1);
+            v0 = vshrq_n_u8(v0, 2);
+            v1 = vshrq_n_u8(v1, 2);
+            h0 = vshrq_n_u8(h0, 1);
+            h1 = vshrq_n_u8(h1, 1);
+        }
+    }
+}
+
+ALWAYS_INLINE float32x4_t dot16f(int8x16_t q, const float *x) {
+    int16x8_t a = vmovl_s8(vget_low_s8(q)), b = vmovl_s8(vget_high_s8(q));
+    float32x4_t p = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a))), vld1q_f32(x));
+    p = vfmaq_f32(p, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a))), vld1q_f32(x + 4));
+    p = vfmaq_f32(p, vcvtq_f32_s32(vmovl_s16(vget_low_s16(b))), vld1q_f32(x + 8));
+    return vfmaq_f32(p, vcvtq_f32_s32(vmovl_s16(vget_high_s16(b))), vld1q_f32(x + 12));
+}
+
+ALWAYS_INLINE float32x4_t sum16f(const float *x) {
+    float32x4_t s0 = vaddq_f32(vld1q_f32(x), vld1q_f32(x + 4));
+    float32x4_t s1 = vaddq_f32(vld1q_f32(x + 8), vld1q_f32(x + 12));
+    return vaddq_f32(s0, s1);
+}
+
+static float row_dot_q2kf(const void *wrow, const void *x, int nblocks32) {
+    const q2k_block_t *w = wrow;
+    const float *xf = x;
+    int nb = nblocks32 / 8;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        int8x16_t q[16];
+        unpack_q2k_neon(&w[b], q);
+        float d = (float)w[b].d, dmin = (float)w[b].dmin;
+        const float *xb = xf + (size_t)b * QK_WEIGHTS;
+        for (int j = 0; j < 16; j++) {
+            acc = vfmaq_n_f32(acc, dot16f(q[j], xb + 16 * j), d * (float)(w[b].scales[j] & 0x0F));
+            acc = vfmsq_f32(acc, sum16f(xb + 16 * j), vdupq_n_f32(dmin * (float)(w[b].scales[j] >> 4)));
+        }
+    }
+    return vaddvq_f32(acc);
+}
+
+static float row_dot_q3kf(const void *wrow, const void *x, int nblocks32) {
+    const q3k_block_t *w = wrow;
+    const float *xf = x;
+    int nb = nblocks32 / 8;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    int8_t sc[16];
+    for (int b = 0; b < nb; b++) {
+        int8x16_t q[16];
+        unpack_q3k_neon(&w[b], q);
+        unpack_q3k_scales(w[b].scales, sc);
+        float d = (float)w[b].d;
+        const float *xb = xf + (size_t)b * QK_WEIGHTS;
+        for (int j = 0; j < 16; j++)
+            acc = vfmaq_n_f32(acc, dot16f(q[j], xb + 16 * j), d * (float)sc[j]);
+    }
+    return vaddvq_f32(acc);
+}
+
+void q2kf_matmul_neon(const q2k_block_t *w, int rows, int cols, const float *x, int n, float *y,
+                      q4_pool_t *pool) {
+    rowmm_run(w, sizeof(q2k_block_t) * (size_t)(cols / QK_WEIGHTS), rows, cols, x,
+              sizeof(float) * (size_t)cols, n, y, pool, row_dot_q2kf);
+}
+
+void q3kf_matmul_neon(const q3k_block_t *w, int rows, int cols, const float *x, int n, float *y,
+                      q4_pool_t *pool) {
+    rowmm_run(w, sizeof(q3k_block_t) * (size_t)(cols / QK_WEIGHTS), rows, cols, x,
+              sizeof(float) * (size_t)cols, n, y, pool, row_dot_q3kf);
+}
+
+static float row_dot_q2k8(const void *wrow, const void *x, int nblocks32) {
+    const q2k_block_t *w = wrow;
+    const q8_block_t *xq = x;
+    int nb = nblocks32 / 8;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        int8x16_t q[16];
+        unpack_q2k_neon(&w[b], q);
+        float d = (float)w[b].d, dmin = (float)w[b].dmin;
+        for (int j = 0; j < 16; j++) {
+            const q8_block_t *a = &xq[b * 8 + (j >> 1)];
+            int8x16_t av = vld1q_s8(a->qs + (j & 1) * 16);
+            int32_t sqa = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q[j], av));
+            int32_t sa = vaddlvq_s8(av);
+            uint8_t sc = w[b].scales[j] & 0x0F, m = w[b].scales[j] >> 4;
+            acc += a->scale * (d * (float)(sc * sqa) - dmin * (float)(m * sa));
+        }
+    }
+    return acc;
+}
+
+static float row_dot_q3k8(const void *wrow, const void *x, int nblocks32) {
+    const q3k_block_t *w = wrow;
+    const q8_block_t *xq = x;
+    int nb = nblocks32 / 8;
+    float acc = 0.0f;
+    int8_t sc[16];
+    for (int b = 0; b < nb; b++) {
+        int8x16_t q[16];
+        unpack_q3k_neon(&w[b], q);
+        unpack_q3k_scales(w[b].scales, sc);
+        float d = (float)w[b].d;
+        for (int j = 0; j < 16; j++) {
+            const q8_block_t *a = &xq[b * 8 + (j >> 1)];
+            int8x16_t av = vld1q_s8(a->qs + (j & 1) * 16);
+            int32_t sqa = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q[j], av));
+            acc += a->scale * d * (float)((int32_t)sc[j] * sqa);
+        }
+    }
+    return acc;
+}
+
+void q2k8_matmul_neon(const q2k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
+                      float *y, q4_pool_t *pool) {
+    rowmm_run(w, sizeof(q2k_block_t) * (size_t)(cols / QK_WEIGHTS), rows, cols, xq,
+              sizeof(q8_block_t) * (size_t)(cols / 32), n, y, pool, row_dot_q2k8);
+}
+
+void q3k8_matmul_neon(const q3k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
+                      float *y, q4_pool_t *pool) {
+    rowmm_run(w, sizeof(q3k_block_t) * (size_t)(cols / QK_WEIGHTS), rows, cols, xq,
+              sizeof(q8_block_t) * (size_t)(cols / 32), n, y, pool, row_dot_q3k8);
+}

@@ -160,7 +160,7 @@ static void build_tensors_seed(unsigned seed) {
         add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
         add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
         add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
-        uint32_t wo_type = g_kquant == 1 ? (l == 0 ? 12 : 14) : g_kquant == 2 ? 13 : g_kquant == 3 ? 3 : 2;
+        uint32_t wo_type = g_kquant == 1 ? (l == 0 ? 12 : 14) : g_kquant == 2 ? 13 : g_kquant == 3 ? 3 : g_kquant == 4 ? 10 : g_kquant == 5 ? 11 : 2;
         add_matrix(T("attn_output.weight"), wo_type, (uint64_t)g_qd, D);
         add_matrix(T("ffn_gate.weight"), 2, D, F);
         add_matrix(T("ffn_up.weight"), 2, D, F);
@@ -507,7 +507,7 @@ static void check_model(const char *arch, int rope_dims, float factor, int full)
     float *base[2];
     for (int precise = 0; precise <= 1; precise++) {
         base[precise] = run(precise ? mp : m, ids, N, 4, precise, 0);
-        if (g_kquant && !precise) {
+        if (g_kquant >= 1 && g_kquant <= 3 && !precise) {
             uint32_t t0 = g_kquant == 1 ? 12 : g_kquant == 2 ? 13 : 3, t1 = g_kquant == 1 ? 14 : g_kquant == 2 ? 13 : 3;
             EXPECT(m->layers[0].wo.type == t0 && m->layers[0].wo.packed && m->layers[1].wo.type == t1 &&
                        m->layers[1].wo.packed && !mp->layers[0].wo.packed,
@@ -677,7 +677,7 @@ int main(void) {
     expect_load_error("wrong architecture", write_model("gemma", NULL, NULL, 999, 0, H), "unsupported architecture");
     expect_load_error("missing tensor", write_model("qwen2", "blk.1.ffn_up.weight", NULL, 999, 0, H), "missing tensor 'blk.1.ffn_up.weight'");
     expect_load_error("wrong shape", write_model("qwen2", NULL, "blk.0.attn_k.weight", 999, 3 * KVD, H), "blk.0.attn_k.weight");
-    expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K");
+    expect_load_error("unsupported matrix type", write_model("qwen2", NULL, "blk.0.attn_q.weight", 1, 0, H), "only Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K");
     expect_load_error("head counts", write_model("qwen2", NULL, NULL, 999, 0, 3), "head counts");
 
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
@@ -692,9 +692,9 @@ int main(void) {
                       write_model("qwen3", NULL, "blk.0.attn_q_norm.weight", 1, 0, H), "attn_q_norm");
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
 
-    /* Qwen3 with K-quant attn_output (Q4_K / Q6_K, and Q5_K): repacked int8 path vs reference, batched vs one by one. */
+    /* Qwen3 with K-quant attn_output (Q4_K / Q6_K, Q5_K, Q2_K, Q3_K): repacked/unpacked int8 path vs reference, batched vs one by one. */
     set_qwen3(HDK);
-    for (int kq = 1; kq <= 3; kq++) {
+    for (int kq = 1; kq <= 5; kq++) {
         g_kquant = kq;
         build_tensors_seed(77 + (unsigned)kq);
         check_model("qwen3", HDK, 0, kq == 1);

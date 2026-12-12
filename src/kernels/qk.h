@@ -25,6 +25,20 @@
 #define QK_WEIGHTS 256
 
 typedef struct {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    __fp16 d;
+    __fp16 dmin;
+} q2k_block_t;
+
+typedef struct {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    __fp16 d;
+} q3k_block_t;
+
+typedef struct {
     __fp16 d;
     __fp16 dmin;
     uint8_t scales[12];
@@ -39,6 +53,8 @@ typedef struct {
     uint8_t qs[128];
 } q5k_block_t;
 
+_Static_assert(sizeof(q2k_block_t) == 84, "q2k_block_t must match the GGUF Q2_K layout");
+_Static_assert(sizeof(q3k_block_t) == 110, "q3k_block_t must match the GGUF Q3_K layout");
 _Static_assert(sizeof(q4k_block_t) == 144, "q4k_block_t must match the GGUF Q4_K layout");
 _Static_assert(sizeof(q5k_block_t) == 176, "q5k_block_t must match the GGUF Q5_K layout");
 
@@ -49,10 +65,18 @@ void qk_unpack_scales(const uint8_t scales[12], uint8_t sc[8], uint8_t m[8]);
  * Dequantizes `cols` weights (a multiple of 256) of one row, rounding exactly
  * as gguf-py does in fp32: (d * sc) * q - dmin * m, without fused multiply-add.
  */
+void q2k_dequant_row(const q2k_block_t *row, int cols, float *out);
+void q3k_dequant_row(const q3k_block_t *row, int cols, float *out);
 void q4k_dequant_row(const q4k_block_t *row, int cols, float *out);
 void q5k_dequant_row(const q5k_block_t *row, int cols, float *out);
 
 /* Weights against fp32 activations, same shapes as q4_matmul_*. */
+void q2kf_matmul_scalar(const q2k_block_t *w, int rows, int cols, const float *x, int n, float *y);
+void q2kf_matmul_neon(const q2k_block_t *w, int rows, int cols, const float *x, int n, float *y,
+                      q4_pool_t *pool);
+void q3kf_matmul_scalar(const q3k_block_t *w, int rows, int cols, const float *x, int n, float *y);
+void q3kf_matmul_neon(const q3k_block_t *w, int rows, int cols, const float *x, int n, float *y,
+                      q4_pool_t *pool);
 void q4kf_matmul_scalar(const q4k_block_t *w, int rows, int cols, const float *x, int n, float *y);
 void q4kf_matmul_neon(const q4k_block_t *w, int rows, int cols, const float *x, int n, float *y,
                       q4_pool_t *pool);
@@ -66,6 +90,12 @@ void q5kf_matmul_neon(const q5k_block_t *w, int rows, int cols, const float *x, 
  * layout with per-block sums (one malloc per call); if that allocation fails
  * they fall back to the scalar kernel.
  */
+void q2k8_matmul_scalar(const q2k_block_t *w, int rows, int cols, const q8_block_t *xq, int n, float *y);
+void q2k8_matmul_neon(const q2k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
+                      float *y, q4_pool_t *pool);
+void q3k8_matmul_scalar(const q3k_block_t *w, int rows, int cols, const q8_block_t *xq, int n, float *y);
+void q3k8_matmul_neon(const q3k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
+                      float *y, q4_pool_t *pool);
 void q4k8_matmul_scalar(const q4k_block_t *w, int rows, int cols, const q8_block_t *xq, int n, float *y);
 void q4k8_matmul_neon(const q4k_block_t *w, int rows, int cols, const q8_block_t *xq, int n,
                       float *y, q4_pool_t *pool);

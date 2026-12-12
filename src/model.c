@@ -89,12 +89,15 @@ static int want_matrix(const gguf_t *g, const char *name, int cols, int rows, nc
     const gguf_tensor_t *t = want(g, name, (uint64_t)cols, (uint64_t)rows, 0, err, errlen);
     if (!t) return 0;
     if (t->type != GGUF_TYPE_Q4_0 && t->type != GGUF_TYPE_Q4_1 && t->type != GGUF_TYPE_Q8_0 &&
+        t->type != GGUF_TYPE_Q2_K && t->type != GGUF_TYPE_Q3_K &&
         t->type != GGUF_TYPE_Q6_K && t->type != GGUF_TYPE_Q4_K && t->type != GGUF_TYPE_Q5_K) {
-        set_err(err, errlen, "tensor '%s' is %s; only Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K matrices are supported",
+        set_err(err, errlen,
+                "tensor '%s' is %s; only Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K matrices are supported",
                 name, gguf_type_name(t->type));
         return 0;
     }
-    if ((t->type == GGUF_TYPE_Q4_K || t->type == GGUF_TYPE_Q5_K) && cols % QK_WEIGHTS) {
+    if ((t->type == GGUF_TYPE_Q2_K || t->type == GGUF_TYPE_Q3_K ||
+         t->type == GGUF_TYPE_Q4_K || t->type == GGUF_TYPE_Q5_K) && cols % QK_WEIGHTS) {
         set_err(err, errlen, "tensor '%s': %s rows must be a multiple of %d weights", name,
                 gguf_type_name(t->type), QK_WEIGHTS);
         return 0;
@@ -542,6 +545,10 @@ static void embed_row(const nc_weight_t *w, int row, float *out) {
         }
     } else if (w->type == GGUF_TYPE_Q4_1) {
         q41_dequant_row((const q41_block_t *)w->data + (size_t)row * nb, w->cols, out);
+    } else if (w->type == GGUF_TYPE_Q2_K) {
+        q2k_dequant_row((const q2k_block_t *)w->data + (size_t)row * (w->cols / QK_WEIGHTS), w->cols, out);
+    } else if (w->type == GGUF_TYPE_Q3_K) {
+        q3k_dequant_row((const q3k_block_t *)w->data + (size_t)row * (w->cols / QK_WEIGHTS), w->cols, out);
     } else if (w->type == GGUF_TYPE_Q6_K) {
         q6k_dequant_row((const q6k_block_t *)w->data + (size_t)row * (w->cols / Q6K_WEIGHTS), w->cols, out);
     } else if (w->type == GGUF_TYPE_Q4_K) {
@@ -602,6 +609,8 @@ static int same_packed(const nc_weight_t *a, const nc_weight_t *b) {
 static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, float *y, int quantized) {
     if (c->precise) {
         if (w->type == GGUF_TYPE_Q4_0) q4_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
+        else if (w->type == GGUF_TYPE_Q2_K) q2kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
+        else if (w->type == GGUF_TYPE_Q3_K) q3kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         else if (w->type == GGUF_TYPE_Q6_K) q6kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         else if (w->type == GGUF_TYPE_Q4_K) q4kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
         else if (w->type == GGUF_TYPE_Q5_K) q5kf_matmul_neon(w->data, w->rows, w->cols, x, n, y, c->pool);
@@ -615,6 +624,8 @@ static void matmul(nc_ctx_t *c, const nc_weight_t *w, const float *x, int n, flo
                            (w->type == GGUF_TYPE_Q4_1 || w->type == GGUF_TYPE_Q4_K || w->type == GGUF_TYPE_Q5_K));
     if (w->packed) packed_multi(c, 1, &w, &y, n);
     else if (w->type == GGUF_TYPE_Q4_0) q4q8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
+    else if (w->type == GGUF_TYPE_Q2_K) q2k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
+    else if (w->type == GGUF_TYPE_Q3_K) q3k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q6_K) q6k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q4_K) q4k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);
     else if (w->type == GGUF_TYPE_Q5_K) q5k8_matmul_neon(w->data, w->rows, w->cols, c->xq, n, y, c->pool);

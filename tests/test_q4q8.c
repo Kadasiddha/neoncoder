@@ -816,6 +816,99 @@ static void check_q8x4(int rows, int cols, int n) {
     free(w); free(x); free(xq); free(pk); free(ys); free(y1); free(yt);
 }
 
+static void check_q2k3k(int three, int rows, int cols, int n, acts_t mode, q4_pool_t *const pools[4]) {
+    const char *name = three ? "Q3_K" : "Q2_K";
+    int nb = cols / QK_WEIGHTS, n32 = cols / 32;
+    size_t ny = (size_t)n * rows;
+    size_t blk_bytes = three ? sizeof(q3k_block_t) : sizeof(q2k_block_t);
+    unsigned char *w = malloc((size_t)rows * nb * blk_bytes);
+    for (size_t i = 0; i < (size_t)rows * nb * blk_bytes; i++) w[i] = (unsigned char)(rand() & 0xFF);
+    for (size_t b = 0; b < (size_t)rows * nb; b++) {
+        __fp16 d = (__fp16)(0.05f + 0.05f * (float)(rand() & 7));
+        __fp16 dmin = (__fp16)(0.02f + 0.03f * (float)(rand() & 7));
+        if (three) {
+            q3k_block_t *blk = (q3k_block_t *)w + b;
+            blk->d = d;
+        } else {
+            q2k_block_t *blk = (q2k_block_t *)w + b;
+            blk->d = d;
+            blk->dmin = dmin;
+        }
+    }
+    float *x = malloc(sizeof(float) * (size_t)n * cols);
+    q8_block_t *xq = malloc(sizeof(q8_block_t) * (size_t)n * n32);
+    float *y8s = malloc(sizeof(float) * ny), *y8n = malloc(sizeof(float) * ny), *y8p = malloc(sizeof(float) * ny);
+    float *yfs = malloc(sizeof(float) * ny), *yfn = malloc(sizeof(float) * ny), *yfp = malloc(sizeof(float) * ny);
+    q4_block_t dummy;
+    fill(&dummy, 1, x, (size_t)n * cols, mode);
+    q8_quantize_neon(x, n, cols, xq);
+    if (three) {
+        q3k8_matmul_scalar((const q3k_block_t *)w, rows, cols, xq, n, y8s);
+        q3kf_matmul_scalar((const q3k_block_t *)w, rows, cols, x, n, yfs);
+        q3k8_matmul_neon((const q3k_block_t *)w, rows, cols, xq, n, y8n, NULL);
+        q3kf_matmul_neon((const q3k_block_t *)w, rows, cols, x, n, yfn, NULL);
+    } else {
+        q2k8_matmul_scalar((const q2k_block_t *)w, rows, cols, xq, n, y8s);
+        q2kf_matmul_scalar((const q2k_block_t *)w, rows, cols, x, n, yfs);
+        q2k8_matmul_neon((const q2k_block_t *)w, rows, cols, xq, n, y8n, NULL);
+        q2kf_matmul_neon((const q2k_block_t *)w, rows, cols, x, n, yfn, NULL);
+    }
+
+    int pooled_same = 1;
+    for (int k = 0; k < 4; k++) {
+        if (three) {
+            q3k8_matmul_neon((const q3k_block_t *)w, rows, cols, xq, n, y8p, pools[k]);
+            q3kf_matmul_neon((const q3k_block_t *)w, rows, cols, x, n, yfp, pools[k]);
+        } else {
+            q2k8_matmul_neon((const q2k_block_t *)w, rows, cols, xq, n, y8p, pools[k]);
+            q2kf_matmul_neon((const q2k_block_t *)w, rows, cols, x, n, yfp, pools[k]);
+        }
+        pooled_same &= !memcmp(y8n, y8p, sizeof(float) * ny) && !memcmp(yfn, yfp, sizeof(float) * ny);
+    }
+
+    double *ref = malloc(sizeof(double) * ny);
+    float *rowbuf = malloc(sizeof(float) * (size_t)cols);
+    for (int r = 0; r < rows; r++) {
+        if (three) q3k_dequant_row((const q3k_block_t *)w + (size_t)r * nb, cols, rowbuf);
+        else q2k_dequant_row((const q2k_block_t *)w + (size_t)r * nb, cols, rowbuf);
+        for (int t = 0; t < n; t++) {
+            double sum = 0.0;
+            for (int c = 0; c < cols; c++) sum += (double)rowbuf[c] * (double)x[(size_t)t * cols + c];
+            ref[(size_t)t * rows + r] = sum;
+        }
+    }
+    free(rowbuf);
+
+    double err_f = 0, err_8 = 0, norm = 0, diff_f = 0, diff_8 = 0, max_ref = 1e-30;
+    for (size_t i = 0; i < ny; i++) {
+        double df = (double)yfn[i] - ref[i];
+        double d8 = (double)y8n[i] - ref[i];
+        err_f += df * df;
+        err_8 += d8 * d8;
+        norm += ref[i] * ref[i];
+        double ar = fabs(ref[i]);
+        if (ar > max_ref) max_ref = ar;
+        double sf = fabs((double)yfn[i] - (double)yfs[i]);
+        double s8 = fabs((double)y8n[i] - (double)y8s[i]);
+        if (sf > diff_f) diff_f = sf;
+        if (s8 > diff_8) diff_8 = s8;
+    }
+    double rel_f = norm > 0 ? sqrt(err_f / norm) : sqrt(err_f);
+    double rel_8 = norm > 0 ? sqrt(err_8 / norm) : sqrt(err_8);
+    double rel_df = diff_f / max_ref;
+    checks++;
+    if (!pooled_same || rel_f > 1e-4 || rel_8 > 0.1 || rel_df > 1e-4 || diff_8 > 1e-3) {
+        failures++;
+        fprintf(stderr, "FAIL %s %dx%d n=%d mode=%d: pooled=%d rel_f=%.3e rel_8=%.3e rel_df=%.3e diff_8=%.3e\n",
+                name, rows, cols, n, (int)mode, pooled_same, rel_f, rel_8, rel_df, diff_8);
+    }
+
+    free(w); free(x); free(xq);
+    free(y8s); free(y8n); free(y8p);
+    free(yfs); free(yfn); free(yfp);
+    free(ref);
+}
+
 int main(void) {
     srand(99);
     pool8 = q4_pool_create(8);
@@ -896,6 +989,14 @@ int main(void) {
     for (int five = 0; five <= 1; five++)
         for (int n = 2; n <= 17; n++)
             if (n != 3 && n != 8) check_qk(five, 20, 768, n, ACTS_OUTLIERS, qkpools);
+    for (int three = 0; three <= 1; three++) {
+        for (size_t s = 0; s < sizeof(qkshapes) / sizeof(qkshapes[0]); s++)
+            for (size_t k = 0; k < sizeof(qkns) / sizeof(qkns[0]); k++)
+                for (int m = ACTS_UNIFORM; m <= ACTS_TINY; m++)
+                    check_q2k3k(three, qkshapes[s][0], qkshapes[s][1], qkns[k], (acts_t)m, qkpools);
+        for (int n = 2; n <= 17; n++)
+            if (n != 3 && n != 8) check_q2k3k(three, 19, 768, n, ACTS_OUTLIERS, qkpools);
+    }
     for (int k = 0; k < 4; k++) q4_pool_destroy(qkpools[k]);
 
     q4_pool_destroy(pool8);
