@@ -42,6 +42,14 @@ int tok_is_special(const tok_t *t, int32_t id);
 size_t tok_encode(const tok_t *t, const char *text, size_t len, int parse_special,
                   int32_t *out, size_t max_out);
 
+/*
+ * Single-pass variant of tok_encode: allocates and returns a buffer of
+ * prefix_pad + *out_len + suffix_pad int32_t slots, with the encoded token ids
+ * written starting at index prefix_pad. Returns NULL on allocation failure.
+ */
+int32_t *tok_encode_alloc(const tok_t *t, const char *text, size_t len, int parse_special,
+                          size_t prefix_pad, size_t suffix_pad, size_t *out_len);
+
 /* Raw bytes of one token (may be a partial UTF-8 sequence); NULL for an invalid id. */
 const char *tok_piece(const tok_t *t, int32_t id, size_t *len);
 /* Copies the token's bytes into buf (up to cap) and returns their full length. */

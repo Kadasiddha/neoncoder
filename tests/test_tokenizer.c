@@ -195,6 +195,37 @@ static void check_builtin(const tok_t *t) {
     char small[2];
     size_t pl = tok_decode(t, full[1], small, sizeof(small));
     EXPECT(pl == tok_decode(t, full[1], NULL, 0), "tok_decode reports full length past cap");
+
+    /* tok_encode_alloc: empty input, padding, special tokens, and multi-span text. */
+    size_t alen = 999;
+    int32_t *empty_a = tok_encode_alloc(t, "", 0, 1, 0, 0, &alen);
+    EXPECT(empty_a != NULL && alen == 0, "tok_encode_alloc empty input");
+    free(empty_a);
+
+    int32_t *empty_pad = tok_encode_alloc(t, "", 0, 1, 2, 3, &alen);
+    EXPECT(empty_pad != NULL && alen == 0, "tok_encode_alloc empty input with padding");
+    if (empty_pad) {
+        for (size_t i = 0; i < 5; i++) empty_pad[i] = (int32_t)i;
+        free(empty_pad);
+    }
+
+    const char *multi =
+        "<|im_start|>system\nyou are helpful<|im_end|>\n<|im_start|>user\nint main() { return 0; }<|im_end|>";
+    for (int ps = 0; ps <= 1; ps++) {
+        size_t ref_n = 0;
+        int32_t *ref = encode(t, multi, strlen(multi), ps, &ref_n);
+        size_t pre = 1, suf = 5;
+        size_t got_n = 0;
+        int32_t *got = tok_encode_alloc(t, multi, strlen(multi), ps, pre, suf, &got_n);
+        EXPECT(ref && got && got_n == ref_n && !memcmp(got + pre, ref, ref_n * sizeof(int32_t)),
+               "tok_encode_alloc matches tok_encode on multi-span text");
+        if (got) {
+            got[0] = -1;
+            for (size_t i = 0; i < suf; i++) got[pre + got_n + i] = -2;
+            free(got);
+        }
+        free(ref);
+    }
 }
 
 typedef struct {

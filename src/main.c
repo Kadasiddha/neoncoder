@@ -228,26 +228,13 @@ int main(int argc, char **argv) {
     } else {
         bos = tok_add_bos(tok) ? 1 : 0;
     }
-    size_t n_text = tok_encode(tok, text, text_len, chat, NULL, 0);
-    if (n_text == SIZE_MAX || n_text > SIZE_MAX - bos) {
+    size_t n_text = 0;
+    ids = tok_encode_alloc(tok, text, text_len, chat, bos, (size_t)n_predict + 1, &n_text);
+    if (!ids) {
         fprintf(stderr, "error: tokenization failed\n");
         goto cleanup;
     }
     size_t n_prompt = n_text + bos;
-    size_t max_ids = SIZE_MAX / sizeof(int32_t);
-    if ((size_t)n_predict > max_ids - 1 || n_prompt > max_ids - 1 - (size_t)n_predict) {
-        fprintf(stderr, "error: out of memory\n");
-        goto cleanup;
-    }
-    ids = malloc(sizeof(int32_t) * (n_prompt + (size_t)n_predict + 1));
-    if (!ids) {
-        fprintf(stderr, "error: out of memory\n");
-        goto cleanup;
-    }
-    if (tok_encode(tok, text, text_len, chat, ids + bos, n_text) != n_text) {
-        fprintf(stderr, "error: tokenization failed\n");
-        goto cleanup;
-    }
     if (bos) ids[0] = tok_bos(tok);
     if (n_prompt == 0 || n_prompt > (size_t)n_ctx || (size_t)n_predict > (size_t)n_ctx - n_prompt) {
         fprintf(stderr, "error: prompt is %zu tokens; with -n %d it must fit in -c %d\n", n_prompt,

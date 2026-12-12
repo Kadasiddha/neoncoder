@@ -625,16 +625,15 @@ static void handle_generation(server_t *s, int fd, const json_t *body, int chat,
     }
     /* Chat templates carry special tokens (and BOS); raw completion prompts are plain text, like the CLI. */
     size_t bos = !chat && tok_add_bos(s->tok) && prompt.len ? 1 : 0;
-    size_t nt = tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, NULL, 0);
-    size_t n = nt == SIZE_MAX ? SIZE_MAX : nt + bos;
-    int32_t *ids = n == SIZE_MAX ? NULL : malloc(sizeof(int32_t) * (n ? n : 1));
-    if (ids && bos) ids[0] = tok_bos(s->tok);
-    if (!ids || tok_encode(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, ids + bos, nt) != nt) {
+    size_t nt = 0;
+    int32_t *ids = tok_encode_alloc(s->tok, prompt.p ? prompt.p : "", prompt.len, chat, bos, 0, &nt);
+    if (!ids) {
         send_error(fd, 500, "tokenization failed");
-        free(ids);
         sb_free(&prompt);
         return;
     }
+    size_t n = nt + bos;
+    if (bos) ids[0] = tok_bos(s->tok);
     sb_free(&prompt);
     if (n == 0) {
         send_error(fd, 400, "prompt is empty");

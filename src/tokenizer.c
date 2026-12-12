@@ -471,17 +471,55 @@ static int32_t word_id(const tok_t *t, const uint8_t *bytes, size_t nb) {
     }
 }
 
+typedef struct {
+    int32_t *buf;
+    size_t cap;
+    size_t count;
+    size_t offset;
+    int alloc;
+    int oom;
+} tok_out_t;
+
+static void emit_tok(tok_out_t *o, int32_t id) {
+    if (o->alloc) {
+        if (o->oom) return;
+        if (o->count > SIZE_MAX - o->offset) {
+            o->oom = 1;
+            return;
+        }
+        size_t idx = o->offset + o->count;
+        if (idx >= o->cap) {
+            size_t new_cap = o->cap ? o->cap * 2 : 64;
+            if (new_cap <= idx) new_cap = idx + 64;
+            if (new_cap > SIZE_MAX / sizeof(int32_t)) {
+                o->oom = 1;
+                return;
+            }
+            int32_t *nb = realloc(o->buf, sizeof(int32_t) * new_cap);
+            if (!nb) {
+                o->oom = 1;
+                return;
+            }
+            o->buf = nb;
+            o->cap = new_cap;
+        }
+        o->buf[idx] = id;
+        o->count++;
+    } else {
+        if (o->count < o->cap) o->buf[o->count] = id;
+        o->count++;
+    }
+}
+
 static void bpe(const tok_t *t, const uint8_t *bytes, size_t nb, bpe_scratch_t *s,
-                int32_t *out, size_t max_out, size_t *count) {
+                tok_out_t *o) {
     int32_t whole = t->word_slot && nb > 1 ? word_id(t, bytes, nb) : -1;
     if (whole >= 0) {
-        if (*count < max_out) out[*count] = whole;
-        (*count)++;
+        emit_tok(o, whole);
         return;
     }
     if (nb == 1) {
-        if (*count < max_out) out[*count] = t->byte_id[bytes[0]];
-        (*count)++;
+        emit_tok(o, t->byte_id[bytes[0]]);
         return;
     }
     for (size_t i = 0; i < nb; i++) {
@@ -503,8 +541,7 @@ static void bpe(const tok_t *t, const uint8_t *bytes, size_t nb, bpe_scratch_t *
         try_push(t, s, &hn, l);
     }
     for (int32_t i = 0; i >= 0; i = s->next[i]) {
-        if (*count < max_out) out[*count] = s->id[i];
-        (*count)++;
+        emit_tok(o, s->id[i]);
     }
 }
 
@@ -557,13 +594,12 @@ static void deepseek_cuts(const uint32_t *c, size_t n, uint8_t *cut) {
 }
 
 /* Tokenizes text with no added tokens in it. Returns 0 on allocation failure. */
-static int encode_plain(const tok_t *t, const uint8_t *text, size_t len, int32_t *out,
-                        size_t max_out, size_t *count) {
+static int encode_plain(const tok_t *t, const uint8_t *text, size_t len,
+                        bpe_scratch_t *s, tok_out_t *o) {
     if (!len) return 1;
     uint32_t *cps = malloc(sizeof(uint32_t) * len * MAX_DECOMP);
     uint32_t *tmp = malloc(sizeof(uint32_t) * len * MAX_DECOMP);
     uint8_t *cut = t->pre == PRE_DEEPSEEK_CODER ? malloc(len + 1) : NULL;
-    bpe_scratch_t s = {0};
     int ok = cps && tmp && (t->pre != PRE_DEEPSEEK_CODER || cut);
     if (ok) {
         size_t n = utf8_decode(text, len, cps);
@@ -578,14 +614,17 @@ static int encode_plain(const tok_t *t, const uint8_t *text, size_t len, int32_t
                 k = 1;
                 while (!cut[i + k]) k++;
             }
-            if (!(ok = scratch_reserve(&s, k * 4))) break;
-            for (size_t j = i; j < i + k; j++) nb += utf8_encode(cps[j], s.bytes + nb);
-            bpe(t, s.bytes, nb, &s, out, max_out, count);
+            if (!(ok = scratch_reserve(s, k * 4))) break;
+            for (size_t j = i; j < i + k; j++) nb += utf8_encode(cps[j], s->bytes + nb);
+            bpe(t, s->bytes, nb, s, o);
+            if (o->oom) {
+                ok = 0;
+                break;
+            }
             i += k;
         }
     }
     free(cps); free(tmp); free(cut);
-    free(s.id); free(s.prev); free(s.next); free(s.heap); free(s.bytes);
     return ok;
 }
 
@@ -598,10 +637,12 @@ static const added_t *match_added(const tok_t *t, const uint8_t *p, size_t remai
     return NULL;
 }
 
-size_t tok_encode(const tok_t *t, const char *text, size_t len, int parse_special,
-                  int32_t *out, size_t max_out) {
+static int encode_spans(const tok_t *t, const char *text, size_t len, int parse_special,
+                        tok_out_t *o) {
     const uint8_t *p = (const uint8_t *)text;
-    size_t count = 0, start = 0;
+    bpe_scratch_t s = {0};
+    size_t start = 0;
+    int ok = 1;
     /* User-defined added tokens are always matched (as Hugging Face does); control tokens only on request. */
     for (size_t i = 0; i < len;) {
         const added_t *a = match_added(t, p + i, len - i, parse_special);
@@ -609,14 +650,54 @@ size_t tok_encode(const tok_t *t, const char *text, size_t len, int parse_specia
             i++;
             continue;
         }
-        if (!encode_plain(t, p + start, i - start, out, max_out, &count)) return SIZE_MAX;
-        if (count < max_out) out[count] = a->id;
-        count++;
+        if (!encode_plain(t, p + start, i - start, &s, o)) {
+            ok = 0;
+            break;
+        }
+        emit_tok(o, a->id);
+        if (o->oom) {
+            ok = 0;
+            break;
+        }
         i += a->len;
         start = i;
     }
-    if (!encode_plain(t, p + start, len - start, out, max_out, &count)) return SIZE_MAX;
-    return count;
+    if (ok && !encode_plain(t, p + start, len - start, &s, o)) ok = 0;
+    free(s.id); free(s.prev); free(s.next); free(s.heap); free(s.bytes);
+    return ok;
+}
+
+size_t tok_encode(const tok_t *t, const char *text, size_t len, int parse_special,
+                  int32_t *out, size_t max_out) {
+    tok_out_t o = {.buf = out, .cap = max_out};
+    return encode_spans(t, text, len, parse_special, &o) ? o.count : SIZE_MAX;
+}
+
+int32_t *tok_encode_alloc(const tok_t *t, const char *text, size_t len, int parse_special,
+                          size_t prefix_pad, size_t suffix_pad, size_t *out_len) {
+    size_t max_ids = SIZE_MAX / sizeof(int32_t);
+    if (prefix_pad > max_ids || suffix_pad > max_ids - prefix_pad) return NULL;
+    tok_out_t o = {.offset = prefix_pad, .alloc = 1};
+    if (!encode_spans(t, text, len, parse_special, &o) || o.oom) {
+        free(o.buf);
+        return NULL;
+    }
+    if (o.count > max_ids - prefix_pad - suffix_pad) {
+        free(o.buf);
+        return NULL;
+    }
+    size_t need = prefix_pad + o.count + suffix_pad;
+    if (need == 0) need = 1;
+    if (o.cap < need) {
+        int32_t *nb = realloc(o.buf, sizeof(int32_t) * need);
+        if (!nb) {
+            free(o.buf);
+            return NULL;
+        }
+        o.buf = nb;
+    }
+    if (out_len) *out_len = o.count;
+    return o.buf;
 }
 
 size_t tok_nfc(const char *text, size_t len, char *out, size_t cap) {
