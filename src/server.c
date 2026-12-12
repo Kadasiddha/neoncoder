@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 #define MAX_STOPS 4
 #define READ_TIMEOUT_SEC 10
 #define REQUEST_DEADLINE_SEC 30
+#define QUEUE_CAP 16
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -870,6 +872,42 @@ static void linger_close(int fd) {
     close(fd);
 }
 
+/* ---- bounded FIFO request queue ---- */
+
+typedef struct {
+    int fds[QUEUE_CAP];
+    int head, tail, count;
+    int stop;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} fd_queue_t;
+
+typedef struct {
+    server_t *s;
+    fd_queue_t *q;
+} worker_arg_t;
+
+static void *serve_worker(void *arg) {
+    worker_arg_t *w = (worker_arg_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&w->q->mu);
+        while (w->q->count == 0 && !w->q->stop)
+            pthread_cond_wait(&w->q->cv, &w->q->mu);
+        if (w->q->stop) {
+            pthread_mutex_unlock(&w->q->mu);
+            break;
+        }
+        int fd = w->q->fds[w->q->head];
+        w->q->head = (w->q->head + 1) % QUEUE_CAP;
+        w->q->count--;
+        pthread_mutex_unlock(&w->q->mu);
+
+        handle_connection(w->s, fd);
+        linger_close(fd);
+    }
+    return NULL;
+}
+
 /* ---- setup ---- */
 
 static void serve_usage(const char *argv0) {
@@ -1037,6 +1075,16 @@ int serve_main(int argc, char **argv) {
             ss.ss_family == AF_INET6 ? "[" : "", addr, ss.ss_family == AF_INET6 ? "]" : "", bound_port);
     if (!s.loopback) fprintf(stderr, "neoncoder serve: warning: not bound to loopback; anyone who can reach this address can use the model\n");
 
+    fd_queue_t q = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+    worker_arg_t warg = { .s = &s, .q = &q };
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, serve_worker, &warg) != 0) {
+        fprintf(stderr, "error: cannot start worker thread\n");
+        pthread_cond_destroy(&q.cv);
+        pthread_mutex_destroy(&q.mu);
+        goto cleanup;
+    }
+
     while (!g_stop) {
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0) {
@@ -1051,10 +1099,33 @@ int serve_main(int argc, char **argv) {
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        handle_connection(&s, fd);
-        linger_close(fd);
+        pthread_mutex_lock(&q.mu);
+        if (q.count < QUEUE_CAP) {
+            q.fds[q.tail] = fd;
+            q.tail = (q.tail + 1) % QUEUE_CAP;
+            q.count++;
+            pthread_cond_signal(&q.cv);
+            pthread_mutex_unlock(&q.mu);
+        } else {
+            pthread_mutex_unlock(&q.mu);
+            send_error(fd, 503, "server busy");
+            linger_close(fd);
+        }
     }
     fprintf(stderr, "\nneoncoder serve: shutting down\n");
+    pthread_mutex_lock(&q.mu);
+    q.stop = 1;
+    pthread_cond_broadcast(&q.cv);
+    pthread_mutex_unlock(&q.mu);
+    pthread_join(worker, NULL);
+    while (q.count > 0) {
+        int fd = q.fds[q.head];
+        q.head = (q.head + 1) % QUEUE_CAP;
+        q.count--;
+        close(fd);
+    }
+    pthread_cond_destroy(&q.cv);
+    pthread_mutex_destroy(&q.mu);
     rc = 0;
 
 cleanup:

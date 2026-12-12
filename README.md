@@ -307,7 +307,7 @@ float64 NumPy implementation of the model for the forward pass.
 | Tokenizer (`test_tokenizer`) | ids vs Hugging Face's tokenizer on thousands of strings per model, fuzzed inputs, linear-time scaling on adversarial inputs, concurrent `tok_load` under ThreadSanitizer, single-pass `tok_encode_alloc` | 109 checks pass |
 | Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
 | GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |
-| HTTP server, JSON, chat, sampling (`test_server`, `tools/serve_smoke.py`) | parser unit tests, chat formatting (`--no-think`), top-k/top-p sampling, and 300,000 fuzz rounds; end-to-end: every endpoint, streamed text equals non-streamed equals CLI greedy output, stop sequences, longest-common-prefix prompt-cache reuse, `--draft` speculative serving, every error status (400/401/403/404/405/411/413/415/431), `--api-key` Bearer auth, client disconnect mid-stream, clean shutdown; the official `openai` Python client | 140 + 72 checks pass, sanitizers clean, official client works unchanged |
+| HTTP server, JSON, chat, sampling (`test_server`, `tools/serve_smoke.py`) | parser unit tests, chat formatting (`--no-think`), top-k/top-p sampling, and 300,000 fuzz rounds; end-to-end: every endpoint, streamed text equals non-streamed equals CLI greedy output, stop sequences, longest-common-prefix prompt-cache reuse, `--draft` speculative serving, concurrent queued requests, every error status (400/401/403/404/405/411/413/415/431), `--api-key` Bearer auth, client disconnect mid-stream, clean shutdown; the official `openai` Python client | 140 + 75 checks pass, sanitizers clean, official client works unchanged |
 | Sanitizers and platforms | AddressSanitizer, UBSan, ThreadSanitizer across unit tests and CLI; macOS (Apple Clang 21) and AArch64 Linux (GCC 11, Clang 14), with and without `SDOT` | all clean |
 
 ### Real model files
@@ -477,7 +477,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1`
 (pass `--api-key KEY` to require `Authorization: Bearer KEY`; otherwise the API
-key is ignored). Requests are served one at a time. Greedy requests
+key is ignored). Incoming connections are queued in a bounded FIFO (returning
+`503` when full) and processed sequentially by a worker thread. Greedy requests
 (`temperature: 0`) also support speculative decoding via `--draft`, `--draft-n`,
 and `--draft-p`. Qwen3 thinking can be
 disabled by default with `--no-think` or per request via `enable_thinking` /

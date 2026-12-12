@@ -389,6 +389,20 @@ try:
     st, ct, data = request("GET", "/health")
     check(st == 200, "server alive after a client disconnected mid-stream")
 
+    # --- concurrent requests (queued FIFO)
+    conc_results = [None] * 3
+    def run_conc(idx):
+        conc_results[idx] = post("/v1/chat/completions", {"model": model_id, "messages": [{"role": "user", "content": Q}],
+                                                          "temperature": 0, "max_tokens": 64})
+    conc_threads = [threading.Thread(target=run_conc, args=(i,)) for i in range(3)]
+    for t in conc_threads:
+        t.start()
+    for t in conc_threads:
+        t.join(timeout=120)
+    for i, res in enumerate(conc_results):
+        check(res is not None and res[0] == 200 and res[1]["choices"][0]["message"]["content"] == content,
+              f"concurrent request {i}: {res}")
+
     # --- optional: the official OpenAI Python client
     try:
         import openai  # noqa: F401
