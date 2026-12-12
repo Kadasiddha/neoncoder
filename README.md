@@ -488,6 +488,8 @@ only use `--host 0.0.0.0` on a trusted network (ideally with `--api-key`).
 Tool calling, `n > 1`, `best_of > 1`, non-zero penalties, `logit_bias`,
 `suffix`, `echo`, and `logprobs` aren't supported and return 400.
 
+See [docs/integrations.md](docs/integrations.md) for Aider, Continue, Open WebUI, n8n, Dify, and OpenAI SDK setup, and [docs/GLOSSARY.md](docs/GLOSSARY.md) for terminology.
+
 Models are not included. Qwen publishes GGUF builds on Hugging Face (no
 account needed), e.g. `qwen2.5-coder-7b-instruct-q4_0.gguf` from
 [Qwen/Qwen2.5-Coder-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF)
