@@ -745,6 +745,37 @@ int main(void) {
     w_longrope = 1;
     build_tensors_seed(80);
     check_model("phi3", HD / 2, 0, 1);
+
+    w_rope_dims = HD / 2;
+    expect_load_error("phi3 attn_qkv wrong row count",
+                      write_model("phi3", NULL, "blk.0.attn_qkv.weight", 999, (uint64_t)(g_qd + g_kvd), H),
+                      "blk.0.attn_qkv.weight");
+    expect_load_error("phi3 missing attn_qkv",
+                      write_model("phi3", "blk.0.attn_qkv.weight", NULL, 999, 0, H),
+                      "blk.0.attn_qkv.weight");
+    expect_load_error("phi3 rope_factors stored as f16",
+                      write_model("phi3", NULL, "rope_factors.weight", 1, 0, H),
+                      "rope_factors.weight");
+    for (int i = 0; i < n_tensors; i++) {
+        if (!strcmp(tensors[i].name, "rope_factors.weight")) {
+            tensors[i].ne0 = HD / 2;
+            tensors[i].nbytes = (size_t)tensors[i].ne0 * 4;
+            tensors[i].data = realloc(tensors[i].data, tensors[i].nbytes);
+            for (uint64_t j = 0; j < tensors[i].ne0; j++) ((float *)tensors[i].data)[j] = 1.0f;
+            expect_load_error("phi3 rope_factors wrong length",
+                              write_model("phi3", NULL, NULL, 999, 0, H),
+                              "rope_factors.weight");
+            tensors[i].ne0 = HD / 4;
+            tensors[i].nbytes = (size_t)tensors[i].ne0 * 4;
+            ((float *)tensors[i].data)[0] = 0.0f;
+            expect_load_error("phi3 rope_factors non-positive",
+                              write_model("phi3", NULL, NULL, 999, 0, H),
+                              "invalid rope_factors.weight");
+            break;
+        }
+    }
+    w_rope_dims = 0;
+
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
     g_phi3 = 0;
     w_longrope = 0;
