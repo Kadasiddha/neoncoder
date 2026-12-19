@@ -124,13 +124,14 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
         else if (gguf_str_eq(arch_s, "llama")) arch = "llama";
         else if (gguf_str_eq(arch_s, "glm4")) arch = "glm4";
         else if (gguf_str_eq(arch_s, "qwen3")) arch = "qwen3";
+        else if (gguf_str_eq(arch_s, "phi3")) arch = "phi3";
     }
     if (!arch) {
-        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, qwen3, llama, glm4)",
+        set_err(err, errlen, "unsupported architecture '%.*s' (supported: qwen2, qwen3, llama, glm4, phi3)",
                 arch_s.ptr ? (int)(arch_s.len > 64 ? 64 : arch_s.len) : 0, arch_s.ptr ? arch_s.ptr : "");
         goto fail;
     }
-    m->rope_neox = arch[0] == 'q';
+    m->rope_neox = arch[0] == 'q' || !strcmp(arch, "phi3");
     if (!get_int(g, arch, "block_count", &m->n_layer) ||
         !get_int(g, arch, "embedding_length", &m->d_model) ||
         !get_int(g, arch, "feed_forward_length", &m->d_ff) ||
@@ -149,7 +150,7 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
         float factor = 0.0f;
         snprintf(key, sizeof(key), "%s.rope.scaling.type", arch);
         int has_type = gguf_get_str(g, key, &st);
-        if (has_type && !gguf_str_eq(st, "linear") && !gguf_str_eq(st, "none")) {
+        if (has_type && !gguf_str_eq(st, "linear") && !gguf_str_eq(st, "none") && !gguf_str_eq(st, "longrope")) {
             set_err(err, errlen, "unsupported rope scaling '%.*s' (only linear)", (int)(st.len > 32 ? 32 : st.len), st.ptr);
             goto fail;
         }
@@ -210,6 +211,22 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
     }
     if (!(m->output_norm = want_f32(g, "output_norm.weight", (uint64_t)m->d_model, 0, err, errlen)))
         goto fail;
+    {
+        char rerr[256] = "";
+        m->rope_factors = want_f32(g, "rope_factors.weight", (uint64_t)(m->rope_dims / 2), 1, rerr, sizeof(rerr));
+        if (rerr[0]) {
+            set_err(err, errlen, "%s", rerr);
+            goto fail;
+        }
+        if (m->rope_factors) {
+            for (int i = 0; i < m->rope_dims / 2; i++) {
+                if (!(m->rope_factors[i] > 0.0f && isfinite(m->rope_factors[i]))) {
+                    set_err(err, errlen, "invalid rope_factors.weight[%d]", i);
+                    goto fail;
+                }
+            }
+        }
+    }
 
     int kvd = m->n_head_kv * m->head_dim;
     m->layers = calloc((size_t)m->n_layer, sizeof(nc_layer_t));
@@ -223,12 +240,18 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
 #define NAME(s) (snprintf(n, sizeof(n), "blk.%d.%s", i, s), n)
         if (!(L->attn_norm = want_f32(g, NAME("attn_norm.weight"), (uint64_t)m->d_model, 0, err, errlen)) ||
             !(L->ffn_norm = want_f32(g, NAME("ffn_norm.weight"), (uint64_t)m->d_model, 0, err, errlen)) ||
-            !want_matrix(g, NAME("attn_q.weight"), m->d_model, m->q_dim, &L->wq, err, errlen) ||
-            !want_matrix(g, NAME("attn_k.weight"), m->d_model, kvd, &L->wk, err, errlen) ||
-            !want_matrix(g, NAME("attn_v.weight"), m->d_model, kvd, &L->wv, err, errlen) ||
             !want_matrix(g, NAME("attn_output.weight"), m->q_dim, m->d_model, &L->wo, err, errlen) ||
             !want_matrix(g, NAME("ffn_down.weight"), m->d_ff, m->d_model, &L->w_down, err, errlen))
             goto fail;
+        /* Phi-3 stores Q, K, V as one [q; k; v] matrix. */
+        L->fused_qkv = !gguf_find_tensor(g, NAME("attn_q.weight"));
+        if (L->fused_qkv) {
+            if (!want_matrix(g, NAME("attn_qkv.weight"), m->d_model, m->q_dim + 2 * kvd, &L->wq, err, errlen)) goto fail;
+        } else if (!want_matrix(g, NAME("attn_q.weight"), m->d_model, m->q_dim, &L->wq, err, errlen) ||
+                   !want_matrix(g, NAME("attn_k.weight"), m->d_model, kvd, &L->wk, err, errlen) ||
+                   !want_matrix(g, NAME("attn_v.weight"), m->d_model, kvd, &L->wv, err, errlen)) {
+            goto fail;
+        }
         /* GLM-4 stores gate and up as one [gate; up] matrix. */
         L->fused_gate_up = !gguf_find_tensor(g, NAME("ffn_gate.weight"));
         if (L->fused_gate_up) {
@@ -278,7 +301,7 @@ struct nc_ctx {
     q4_pool_t *pool;
     void *k_cache, *v_cache;  /* [layer][pos][kvd]: fp32 for precise contexts, else fp16 */
     int kv16;                 /* K/V cache entries are fp16 (int8 contexts) */
-    float *x, *h, *q, *k, *v, *att, *gate, *up;
+    float *x, *h, *q, *k, *v, *qkv, *att, *gate, *up;
     q8_block_t *xq;
     float *xsum;                /* per block of xq: scale * sum(qs), for repacked Q4_K / Q5_K */
     int xsum_ready;             /* whether xsum matches the current activations in xq */
@@ -400,6 +423,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->q = malloc(sizeof(float) * BATCH * m->q_dim);
     c->k = malloc(sizeof(float) * BATCH * kvd);
     c->v = malloc(sizeof(float) * BATCH * kvd);
+    c->qkv = malloc(sizeof(float) * BATCH * (size_t)(m->q_dim + 2 * kvd));
     c->att = malloc(sizeof(float) * BATCH * m->q_dim);
     c->gate = malloc(sizeof(float) * BATCH * 2 * f); /* fused gate+up writes 2 * d_ff per token */
     c->up = malloc(sizeof(float) * BATCH * f);
@@ -421,7 +445,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     c->part_ms = malloc(sizeof(float) * split_q * 2);
     c->logits = malloc(sizeof(float) * (size_t)m->n_vocab);
     c->logits_rows = 1;
-    if (!c->pool || !c->k_cache || !c->v_cache || !c->x || !c->h || !c->q || !c->k || !c->v ||
+    if (!c->pool || !c->k_cache || !c->v_cache || !c->x || !c->h || !c->q || !c->k || !c->v || !c->qkv ||
         !c->att || !c->gate || !c->up || !c->xq || !c->xsum || !c->rope_cos || !c->rope_sin || !c->scores ||
         !c->kv_tile || !c->attn_acc || !c->attn_ms || !c->part_a || !c->part_ms || !c->logits) {
         set_err(err, errlen, "out of memory (KV cache needs %.1f MB for n_ctx %d)",
@@ -432,6 +456,7 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
     int half = m->rope_dims / 2;
     for (int i = 0; i < half; i++) {
         float inv_freq = (float)pow((double)m->rope_base, -2.0 * i / m->rope_dims);
+        if (m->rope_factors) inv_freq /= m->rope_factors[i];
         for (int pos = 0; pos < n_ctx; pos++) {
             float theta = (float)pos * m->rope_pos_scale * inv_freq;
             c->rope_cos[(size_t)pos * half + i] = cosf(theta);
@@ -462,7 +487,7 @@ void nc_ctx_free(nc_ctx_t *c) {
     if (!c) return;
     q4_pool_destroy(c->pool);
     free(c->k_cache); free(c->v_cache); free(c->x); free(c->h); free(c->q); free(c->k);
-    free(c->v); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->xsum); free(c->rope_cos);
+    free(c->v); free(c->qkv); free(c->att); free(c->gate); free(c->up); free(c->xq); free(c->xsum); free(c->rope_cos);
     free(c->rope_sin); free(c->scores); free(c->kv_tile); free(c->attn_acc);
     free(c->attn_ms); free(c->part_a); free(c->part_ms); free(c->logits);
     free(c);
@@ -1051,7 +1076,15 @@ static void eval_batch(nc_ctx_t *c, const int32_t *tok, int n) {
     for (int l = 0; l < m->n_layer; l++) {
         const nc_layer_t *L = &m->layers[l];
         for (int t = 0; t < n; t++) rmsnorm(c->h + (size_t)t * d, c->x + (size_t)t * d, L->attn_norm, d, m->norm_eps);
-        if (!c->precise && same_packed(&L->wq, &L->wk) && same_packed(&L->wq, &L->wv)) {
+        if (L->fused_qkv) {
+            matmul(c, &L->wq, c->h, n, c->qkv, 0);
+            for (int t = 0; t < n; t++) {
+                const float *src = c->qkv + (size_t)t * (qd + 2 * kvd);
+                memcpy(c->q + (size_t)t * qd, src, (size_t)qd * sizeof(float));
+                memcpy(c->k + (size_t)t * kvd, src + qd, (size_t)kvd * sizeof(float));
+                memcpy(c->v + (size_t)t * kvd, src + qd + kvd, (size_t)kvd * sizeof(float));
+            }
+        } else if (!c->precise && same_packed(&L->wq, &L->wk) && same_packed(&L->wq, &L->wv)) {
             quantize_input(c, c->h, n, d,
                            L->wq.type == GGUF_TYPE_Q4_1 || L->wq.type == GGUF_TYPE_Q4_K || L->wq.type == GGUF_TYPE_Q5_K);
             const nc_weight_t *w3[3] = {&L->wq, &L->wk, &L->wv};

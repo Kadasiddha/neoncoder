@@ -38,7 +38,7 @@ enum { HD3 = 32, HDK = 64, QMAX = H * HDK, KVMAX = HKV * HDK };
  * columns and is stored as Q4_K / Q6_K (g_kquant == 1) or Q5_K (g_kquant == 2),
  * which int8 contexts repack into 4-row groups.
  */
-static int g_qwen3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD, g_kquant = 0, g_embd_type = 2;
+static int g_qwen3 = 0, g_phi3 = 0, g_hd = HD, g_qd = D, g_kvd = KVD, g_kquant = 0, g_embd_type = 2;
 static void set_qwen3(int hd) {
     g_qwen3 = hd != 0;
     g_hd = hd ? hd : HD;
@@ -152,23 +152,32 @@ static void build_tensors_seed(unsigned seed) {
     add_matrix("token_embd.weight", (uint32_t)g_embd_type, D, V);
     add_matrix("output.weight", 8, D, V);
     add_f32("output_norm.weight", D, 1.0f, 0.1f);
+    if (g_phi3) add_f32("rope_factors.weight", (uint64_t)(g_hd / 4), 2.0f, 0.5f);
     for (int l = 0; l < L; l++) {
         char n[64];
 #define T(s) (snprintf(n, sizeof(n), "blk.%d.%s", l, s), n)
         add_f32(T("attn_norm.weight"), D, 1.0f, 0.1f);
         add_f32(T("ffn_norm.weight"), D, 1.0f, 0.1f);
-        add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
-        add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
-        add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
+        if (g_phi3) {
+            add_matrix(T("attn_qkv.weight"), 2, D, (uint64_t)(g_qd + 2 * g_kvd));
+        } else {
+            add_matrix(T("attn_q.weight"), 2, D, (uint64_t)g_qd);
+            add_matrix(T("attn_k.weight"), 2, D, (uint64_t)g_kvd);
+            add_matrix(T("attn_v.weight"), 2, D, (uint64_t)g_kvd);
+        }
         uint32_t wo_type = g_kquant == 1 ? (l == 0 ? 12 : 14) : g_kquant == 2 ? 13 : g_kquant == 3 ? 3 : g_kquant == 4 ? 10 : g_kquant == 5 ? 11 : 2;
         add_matrix(T("attn_output.weight"), wo_type, (uint64_t)g_qd, D);
-        add_matrix(T("ffn_gate.weight"), 2, D, F);
-        add_matrix(T("ffn_up.weight"), 2, D, F);
+        if (g_phi3) {
+            add_matrix(T("ffn_up.weight"), 2, D, 2 * F);
+        } else {
+            add_matrix(T("ffn_gate.weight"), 2, D, F);
+            add_matrix(T("ffn_up.weight"), 2, D, F);
+        }
         add_matrix(T("ffn_down.weight"), 8, F, D);
         if (g_qwen3) {
             add_f32(T("attn_q_norm.weight"), (uint64_t)g_hd, 1.0f, 0.2f);
             add_f32(T("attn_k_norm.weight"), (uint64_t)g_hd, 1.0f, 0.2f);
-        } else {
+        } else if (!g_phi3) {
             add_f32(T("attn_q.bias"), D, 0.0f, 0.1f);
             add_f32(T("attn_k.bias"), KVD, 0.0f, 0.1f);
             add_f32(T("attn_v.bias"), KVD, 0.0f, 0.1f);
@@ -183,6 +192,7 @@ static void build_tensors(void) { build_tensors_seed(77); }
 /* RoPE settings for the next write_model and for the reference: 0 = omit the key. */
 static int w_rope_dims = 0;
 static float w_rope_factor = 0.0f;
+static int w_longrope = 0;
 
 static char *write_model(const char *arch, const char *skip, const char *override_name,
                          uint32_t override_type, uint64_t override_rows, uint32_t head_count) {
@@ -192,7 +202,7 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     u32(&b, 0x46554747u);
     u32(&b, 3);
     u64(&b, (uint64_t)count);
-    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0) + (g_qwen3 ? 2 : 0));
+    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0) + (w_longrope ? 1 : 0) + (g_qwen3 ? 2 : 0));
     char key[96];
     str(&b, "general.architecture"); u32(&b, 8); str(&b, arch);
 #define K(s) (snprintf(key, sizeof(key), "%s.%s", arch, s), key)
@@ -212,6 +222,8 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     if (w_rope_factor > 0) {
         str(&b, K("rope.scaling.type")); u32(&b, 8); str(&b, "linear");
         kv_f32(&b, K("rope.scaling.factor"), w_rope_factor);
+    } else if (w_longrope) {
+        str(&b, K("rope.scaling.type")); u32(&b, 8); str(&b, "longrope");
     }
 #undef K
 
@@ -360,9 +372,12 @@ static double ref_pos_scale = 1.0;
 
 /* NEOX pairs (i, i + dims/2); the original style pairs (2i, 2i+1); dims past ref_dims are not rotated. */
 static void rope(double *v, int heads, int pos) {
+    const tensor_t *rf = find("rope_factors.weight");
     for (int h = 0; h < heads; h++)
         for (int i = 0; i < ref_dims / 2; i++) {
-            double th = pos * ref_pos_scale * pow(10000.0, -2.0 * i / ref_dims);
+            double inv_freq = pow(10000.0, -2.0 * i / ref_dims);
+            if (rf) inv_freq /= ((const float *)rf->data)[i];
+            double th = pos * ref_pos_scale * inv_freq;
             int ia = ref_neox ? i : 2 * i, ib = ref_neox ? i + ref_dims / 2 : 2 * i + 1;
             double a = v[h * g_hd + ia], b = v[h * g_hd + ib];
             v[h * g_hd + ia] = a * cos(th) - b * sin(th);
@@ -384,9 +399,17 @@ static double *reference(const int32_t *ids, int n) {
         for (int t = 0; t < n; t++) {
             double h[D], q[QMAX], k[KVMAX], v[KVMAX], att[QMAX], o[D];
             rms(x + (size_t)t * D, T("attn_norm.weight")->data, h, D);
-            matvec(T("attn_q.weight"), h, q);
-            matvec(T("attn_k.weight"), h, k);
-            matvec(T("attn_v.weight"), h, v);
+            if (T("attn_qkv.weight")) {
+                double qkv[QMAX + 2 * KVMAX];
+                matvec(T("attn_qkv.weight"), h, qkv);
+                memcpy(q, qkv, sizeof(double) * qd);
+                memcpy(k, qkv + qd, sizeof(double) * kvd);
+                memcpy(v, qkv + qd + kvd, sizeof(double) * kvd);
+            } else {
+                matvec(T("attn_q.weight"), h, q);
+                matvec(T("attn_k.weight"), h, k);
+                matvec(T("attn_v.weight"), h, v);
+            }
             if (T("attn_q.bias")) {
                 const float *bq = T("attn_q.bias")->data, *bk = T("attn_k.bias")->data, *bv = T("attn_v.bias")->data;
                 for (int i = 0; i < qd; i++) q[i] += bq[i];
@@ -421,8 +444,15 @@ static double *reference(const int32_t *ids, int n) {
             for (int i = 0; i < D; i++) x[(size_t)t * D + i] += o[i];
             double g[F], u[F];
             rms(x + (size_t)t * D, T("ffn_norm.weight")->data, h, D);
-            matvec(T("ffn_gate.weight"), h, g);
-            matvec(T("ffn_up.weight"), h, u);
+            if (T("ffn_gate.weight")) {
+                matvec(T("ffn_gate.weight"), h, g);
+                matvec(T("ffn_up.weight"), h, u);
+            } else {
+                double gu[2 * F];
+                matvec(T("ffn_up.weight"), h, gu);
+                memcpy(g, gu, sizeof(double) * F);
+                memcpy(u, gu + F, sizeof(double) * F);
+            }
             for (int i = 0; i < F; i++) g[i] = g[i] / (1 + exp(-g[i])) * u[i];
             matvec(T("ffn_down.weight"), g, o);
             for (int i = 0; i < D; i++) x[(size_t)t * D + i] += o[i];
@@ -480,7 +510,7 @@ static void expect_load_error(const char *what, char *path, const char *needle) 
 static void check_model(const char *arch, int rope_dims, float factor, int full) {
     w_rope_dims = rope_dims == g_hd ? 0 : rope_dims;
     w_rope_factor = factor;
-    ref_neox = !strcmp(arch, "qwen2") || !strcmp(arch, "qwen3");
+    ref_neox = !strcmp(arch, "qwen2") || !strcmp(arch, "qwen3") || !strcmp(arch, "phi3");
     ref_dims = rope_dims;
     ref_pos_scale = factor > 0 ? 1.0 / factor : 1.0;
     printf("-- %s, rope over %d of %d dims, linear scaling %g\n", arch, rope_dims, g_hd, factor > 0 ? factor : 1.0);
@@ -709,6 +739,15 @@ int main(void) {
     check_model("qwen2", HD, 0, 0);
     for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
     g_embd_type = 2;
+
+    /* Phi-3: fused attn_qkv.weight, fused ffn_up.weight, partial NEOX RoPE, and LongRoPE rope_factors.weight. */
+    g_phi3 = 1;
+    w_longrope = 1;
+    build_tensors_seed(80);
+    check_model("phi3", HD / 2, 0, 1);
+    for (int i = 0; i < n_tensors; i++) free(tensors[i].data);
+    g_phi3 = 0;
+    w_longrope = 0;
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

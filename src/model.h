@@ -21,6 +21,7 @@ typedef struct {
     const float *q_norm, *k_norm; /* Qwen3: RMSNorm over each head's query / key (head_dim weights), else NULL */
     const float *attn_post_norm, *ffn_post_norm; /* GLM-4: norms on the attention / MLP outputs, else NULL */
     int fused_gate_up; /* w_up holds [gate; up] (2 * d_ff rows) and w_gate is unused */
+    int fused_qkv;     /* wq holds [q; k; v] (q_dim + 2 * kvd rows) and wk, wv are unused */
 } nc_layer_t;
 
 typedef struct {
@@ -30,6 +31,7 @@ typedef struct {
     int rope_dims;         /* leading dims of each head that are rotated (<= head_dim) */
     int rope_neox;         /* 1: pairs (i, i + rope_dims/2) as in qwen2; 0: adjacent pairs as in llama */
     float rope_pos_scale;  /* positions are multiplied by this (1 / linear scaling factor) */
+    const float *rope_factors; /* LongRoPE: rope_dims / 2 frequency factors, else NULL */
     nc_weight_t tok_embd, output; /* output aliases tok_embd when the model ties them */
     const float *output_norm;
     nc_layer_t *layers;
@@ -37,7 +39,7 @@ typedef struct {
     int repacked; /* set by the first int8 context; precise contexts then need a fresh load */
 } nc_model_t;
 
-/* Loads a qwen2, llama or glm4 architecture GGUF; shapes and types are validated against the hyperparameters. */
+/* Loads a qwen2, qwen3, llama, glm4 or phi3 architecture GGUF; shapes and types are validated against the hyperparameters. */
 nc_model_t *nc_model_load(const char *path, char *err, size_t errlen);
 void nc_model_free(nc_model_t *m);
 

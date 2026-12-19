@@ -111,13 +111,13 @@ server work and are checked against independent references (see
 - [x] GGUF loader (`src/gguf.c`): bounds-checks every length, count and
       offset, so malformed files fail with a message instead of reading out
       of bounds. `gguf_inspect` prints a file's contents.
-- [x] Forward pass (`src/model.c`) for the qwen2, qwen3, llama and glm4
+- [x] Forward pass (`src/model.c`) for the qwen2, qwen3, llama, glm4 and phi3
       architectures: embedding, RMSNorm, attention with RoPE (NEOX or
-      adjacent-pair style, full or partial rotation, linear position
+      adjacent-pair style, full or partial rotation, linear or LongRoPE position
       scaling), grouped-query heads and a KV cache (fp16, or fp32 with
       `--precise`), Qwen3's per-head query/key norms and explicit head size,
-      SwiGLU MLP (separate or fused gate/up), GLM-4's post-attention and
-      post-MLP norms, output projection; batched prompt processing;
+      SwiGLU MLP (separate or fused gate/up), fused QKV (phi3), GLM-4's
+      post-attention and post-MLP norms, output projection; batched prompt processing;
       `--precise` mode keeps fp32 activations everywhere.
 - [x] Tokenizer (`src/tokenizer.c`): byte-level BPE with the Qwen2 (NFC +
       regex split), DeepSeek-Coder (split chain, no normalization) and GLM-4
@@ -303,7 +303,7 @@ float64 NumPy implementation of the model for the forward pass.
 | Q4_0 matmul, fp32 activations | exact double reference from the format spec, error bound derived from fp32 rounding; odd block counts, extreme values, NaN, 1-1000 rows, 1-8 tokens | 256 checks pass; worst error ~1% of the rounding bound |
 | Thread pool | every worker runs exactly once per call (2000 runs x 7 pool sizes), wake-up after sleeping, create/destroy churn, 256-thread clamp; output bitwise identical for every thread count | pass; no data races under ThreadSanitizer |
 | Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K kernels (plain, shared `qxq8_common.h` tiled path, and 4-row repacked), fp32 and int8 activations | exact reference plus an error budget for activation rounding; uniform, outlier-heavy and tiny inputs; 1-17 tokens; bitwise identical for every thread count and token by token; K-quant decoding checked bit for bit against `gguf-py` on 50,000 blocks per type; fused `q8` quantization + block sums verified bitwise identical | 2,193 checks pass; int8 error vs exact ~0.4% typical, ~1-2% with outliers; fp32 path ~2e-7 |
-| Model forward pass (`test_model`) | tiny synthetic qwen2 / llama / qwen3 models (incl. Q4_1 embeddings/layers, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K layers) against an independent double-precision implementation; batched vs step/token by token vs thread counts; speculative decoding equals plain greedy; malformed-file errors | 164 checks pass |
+| Model forward pass (`test_model`) | tiny synthetic qwen2 / llama / qwen3 / phi3 models (incl. Q4_1 embeddings/layers, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K layers, fused QKV, LongRoPE) against an independent double-precision implementation; batched vs step/token by token vs thread counts; speculative decoding equals plain greedy; malformed-file errors | 193 checks pass |
 | Tokenizer (`test_tokenizer`) | ids vs Hugging Face's tokenizer on thousands of strings per model, fuzzed inputs, linear-time scaling on adversarial inputs, concurrent `tok_load` under ThreadSanitizer, single-pass `tok_encode_alloc` | 109 checks pass |
 | Test strength | deliberately planted bugs (dropped block, swapped nibbles, wrong rounding, missing scale, off-by-one thread split, ...) | all 15 mutants caught |
 | GGUF loader | valid files with every metadata type; each malformation (bad magic/version, huge counts, duplicate keys/tensors, misaligned or out-of-file data, bad shapes); every truncation of a file; 200,000 randomly corrupted files | 94 checks pass; no out-of-bounds read under AddressSanitizer |
