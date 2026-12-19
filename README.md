@@ -146,7 +146,7 @@ server work and are checked against independent references (see
       `/v1/completions`, `/v1/models`, streaming), so coding tools that speak
       the OpenAI API (Aider, Continue, OpenAI SDKs, Claude Code via a proxy
       such as FCC) can use neoncoder as a local backend
-- [x] Qwen3 architecture (0.6B-8B) and Q4_K / Q5_K weights (Qwen's
+- [x] Qwen3 architecture (0.6B-8B, incl. Qwen3-8B Q4_K_M) and Q4_K / Q5_K weights (Qwen's
       recommended Q4_K_M and Q5_K_M files)
 - [ ] Linux performance on real hardware (Raspberry Pi / Graviton)
 
