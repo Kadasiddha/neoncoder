@@ -37,7 +37,7 @@ typedef struct {
     int control; /* control tokens are only matched when parsing special tokens */
 } added_t;
 
-enum { PRE_QWEN2, PRE_DEEPSEEK_CODER, PRE_GLM4 };
+enum { PRE_QWEN2, PRE_DEEPSEEK_CODER, PRE_GLM4, PRE_GPT4O };
 
 struct tok {
     int32_t n_vocab;
@@ -369,6 +369,52 @@ static size_t pretoken_len(const uint32_t *c, size_t n, size_t i, size_t max_dig
     return e - i - 1;
 }
 
+static size_t gpt4o_pretoken_len(const uint32_t *c, size_t n, size_t i) {
+    uint32_t c0 = c[i];
+    size_t j;
+    if (is_letter(c0) ||
+        (c0 != '\r' && c0 != '\n' && !is_number(c0) && i + 1 < n && is_letter(c[i + 1]))) {
+        j = i + 1;
+        while (j < n && is_letter(c[j])) j++;
+        if (j + 1 < n && c[j] == '\'') {
+            uint32_t a = fold_ascii(c[j + 1]);
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+                j += 2;
+            } else if (j + 2 < n) {
+                uint32_t b = fold_ascii(c[j + 2]);
+                if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) j += 3;
+            }
+        }
+        return j - i;
+    }
+    if (is_number(c0)) {
+        j = i + 1;
+        while (j < n && j - i < 3 && is_number(c[j])) j++;
+        return j - i;
+    }
+
+    j = i + (c0 == ' ');
+    if (j < n && !is_space(c[j]) && !is_letter(c[j]) && !is_number(c[j])) {
+        while (j < n && !is_space(c[j]) && !is_letter(c[j]) && !is_number(c[j])) j++;
+        while (j < n && (c[j] == '\r' || c[j] == '\n' || c[j] == '/')) j++;
+        return j - i;
+    }
+
+    size_t e = i;
+    size_t last_nl = 0;
+    int have_nl = 0;
+    while (e < n && is_space(c[e])) {
+        if (c[e] == '\r' || c[e] == '\n') {
+            last_nl = e;
+            have_nl = 1;
+        }
+        e++;
+    }
+    if (have_nl) return last_nl + 1 - i;
+    if (e == n || e - i < 2) return e - i;
+    return e - i - 1;
+}
+
 static uint64_t hash64(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -609,7 +655,8 @@ static int encode_plain(const tok_t *t, const uint8_t *text, size_t len,
         for (size_t i = 0; i < n && ok;) {
             size_t k, nb = 0;
             if (t->pre != PRE_DEEPSEEK_CODER) {
-                k = pretoken_len(cps, n, i, t->pre == PRE_GLM4 ? 3 : 1);
+                k = t->pre == PRE_GPT4O ? gpt4o_pretoken_len(cps, n, i)
+                                        : pretoken_len(cps, n, i, t->pre == PRE_GLM4 ? 3 : 1);
             } else {
                 k = 1;
                 while (!cut[i + k]) k++;
@@ -771,8 +818,9 @@ tok_t *tok_load(const gguf_t *g, char *err, size_t errlen) {
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "qwen2")) pre_kind = PRE_QWEN2;
     else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) pre_kind = PRE_DEEPSEEK_CODER;
     else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "glm4")) pre_kind = PRE_GLM4;
+    else if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "gpt-4o")) pre_kind = PRE_GPT4O;
     else {
-        set_err(err, errlen, "unsupported pre-tokenizer (supported: \"qwen2\", \"deepseek-coder\", \"glm4\")");
+        set_err(err, errlen, "unsupported pre-tokenizer (supported: \"qwen2\", \"deepseek-coder\", \"glm4\", \"gpt-4o\")");
         return NULL;
     }
     const gguf_kv_t *tk = gguf_find_kv(g, "tokenizer.ggml.tokens");

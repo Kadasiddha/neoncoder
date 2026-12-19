@@ -22,7 +22,9 @@ static long find(const char *p, size_t n, const char *needle, int last) {
 }
 
 chat_format_t chat_format(const gguf_t *g) {
-    gguf_str_t pre, tmpl;
+    gguf_str_t arch, pre, tmpl;
+    if (gguf_get_str(g, "general.architecture", &arch) && gguf_str_eq(arch, "phi3")) return CHAT_PHI3;
+    if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "gpt-4o")) return CHAT_PHI3;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "deepseek-coder")) return CHAT_DEEPSEEK;
     if (gguf_get_str(g, "tokenizer.ggml.pre", &pre) && gguf_str_eq(pre, "glm4")) return CHAT_GLM4;
     /* Qwen2.5's template inserts its default system message; Qwen3's has none. */
@@ -103,6 +105,15 @@ void chat_render_opts(chat_format_t f, const chat_msg_t *msgs, int n, int no_thi
         render_qwen3(msgs, n, no_think, out);
         return;
     }
+    if (f == CHAT_PHI3) {
+        for (int i = 0; i < n; i++) {
+            sb_printf(out, "<|%s|>", msgs[i].role);
+            sb_put(out, msgs[i].text, msgs[i].len);
+            sb_puts(out, "<|end|>");
+        }
+        sb_puts(out, "<|assistant|>");
+        return;
+    }
     if (f == CHAT_GLM4) {
         /* System messages first (in order), then the other turns; no default system message. */
         sb_puts(out, "[gMASK]<sop>");
@@ -159,7 +170,7 @@ void chat_render(chat_format_t f, const chat_msg_t *msgs, int n, sb_t *out) {
 int chat_stop_ids(const tok_t *t, int32_t *out, int max) {
     static const char *names[] = {"<|im_end|>", "<|endoftext|>", "<|EOT|>",
                                   ("<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"),
-                                  "<|user|>", "<|observation|>"};
+                                  "<|user|>", "<|observation|>", "<|end|>"};
     enum { NNAMES = sizeof(names) / sizeof(names[0]) };
     int n = 0;
     int32_t cand[NNAMES + 1];

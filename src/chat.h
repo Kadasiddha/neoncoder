@@ -13,7 +13,7 @@
  * CHAT_CHATML is Qwen2.5's ChatML (adds its default system message);
  * CHAT_QWEN3 is Qwen3's ChatML (no default system message, <think> handling).
  */
-typedef enum { CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4, CHAT_QWEN3 } chat_format_t;
+typedef enum { CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4, CHAT_QWEN3, CHAT_PHI3 } chat_format_t;
 
 typedef struct {
     const char *role; /* "system", "user" or "assistant" */

@@ -17,3 +17,13 @@ test_tokenizer
 tests/data/
 .claude/
 __pycache__/
+AGENTS.md
+ROADMAP.md
+TODO.md
+docs/ACCEPTANCE.md
+docs/ARCHITECTURE.md
+docs/HANDOFF.md
+docs/PROGRESS.md
+docs/PROJECT_DETAILS.md
+docs/ROADMAP.md
+docs/SOURCES.md

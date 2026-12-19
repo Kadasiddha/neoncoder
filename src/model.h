@@ -31,6 +31,7 @@ typedef struct {
     int rope_dims;         /* leading dims of each head that are rotated (<= head_dim) */
     int rope_neox;         /* 1: pairs (i, i + rope_dims/2) as in qwen2; 0: adjacent pairs as in llama */
     float rope_pos_scale;  /* positions are multiplied by this (1 / linear scaling factor) */
+    float rope_attn_factor; /* RoPE cos/sin amplitude multiplier (default 1.0f) */
     const float *rope_factors; /* LongRoPE: rope_dims / 2 frequency factors, else NULL */
     nc_weight_t tok_embd, output; /* output aliases tok_embd when the model ties them */
     const float *output_norm;

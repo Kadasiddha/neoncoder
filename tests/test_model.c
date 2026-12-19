@@ -192,6 +192,7 @@ static void build_tensors(void) { build_tensors_seed(77); }
 /* RoPE settings for the next write_model and for the reference: 0 = omit the key. */
 static int w_rope_dims = 0;
 static float w_rope_factor = 0.0f;
+static float w_rope_attn_factor = 0.0f;
 static int w_longrope = 0;
 
 static char *write_model(const char *arch, const char *skip, const char *override_name,
@@ -202,7 +203,8 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     u32(&b, 0x46554747u);
     u32(&b, 3);
     u64(&b, (uint64_t)count);
-    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0) + (w_longrope ? 1 : 0) + (g_qwen3 ? 2 : 0));
+    u64(&b, 9 + (w_rope_dims ? 1 : 0) + (w_rope_factor > 0 ? 2 : 0) + (w_longrope ? 1 : 0) +
+                (w_rope_attn_factor != 0.0f ? 1 : 0) + (g_qwen3 ? 2 : 0));
     char key[96];
     str(&b, "general.architecture"); u32(&b, 8); str(&b, arch);
 #define K(s) (snprintf(key, sizeof(key), "%s.%s", arch, s), key)
@@ -225,6 +227,7 @@ static char *write_model(const char *arch, const char *skip, const char *overrid
     } else if (w_longrope) {
         str(&b, K("rope.scaling.type")); u32(&b, 8); str(&b, "longrope");
     }
+    if (w_rope_attn_factor != 0.0f) kv_f32(&b, K("rope.scaling.attn_factor"), w_rope_attn_factor);
 #undef K
 
     uint64_t off = 0;
@@ -369,6 +372,7 @@ static void rms(const double *x, const float *w, double *out, int n) {
 
 static int ref_neox = 1, ref_dims = HD;
 static double ref_pos_scale = 1.0;
+static double ref_attn_factor = 1.0;
 
 /* NEOX pairs (i, i + dims/2); the original style pairs (2i, 2i+1); dims past ref_dims are not rotated. */
 static void rope(double *v, int heads, int pos) {
@@ -380,8 +384,9 @@ static void rope(double *v, int heads, int pos) {
             double th = pos * ref_pos_scale * inv_freq;
             int ia = ref_neox ? i : 2 * i, ib = ref_neox ? i + ref_dims / 2 : 2 * i + 1;
             double a = v[h * g_hd + ia], b = v[h * g_hd + ib];
-            v[h * g_hd + ia] = a * cos(th) - b * sin(th);
-            v[h * g_hd + ib] = a * sin(th) + b * cos(th);
+            double cs = cos(th) * ref_attn_factor, sn = sin(th) * ref_attn_factor;
+            v[h * g_hd + ia] = a * cs - b * sn;
+            v[h * g_hd + ib] = a * sn + b * cs;
         }
 }
 
@@ -743,8 +748,17 @@ int main(void) {
     /* Phi-3: fused attn_qkv.weight, fused ffn_up.weight, partial NEOX RoPE, and LongRoPE rope_factors.weight. */
     g_phi3 = 1;
     w_longrope = 1;
+    w_rope_attn_factor = 1.190238f;
+    ref_attn_factor = (double)w_rope_attn_factor;
     build_tensors_seed(80);
     check_model("phi3", HD / 2, 0, 1);
+    ref_attn_factor = 1.0;
+    w_rope_attn_factor = -0.5f;
+    w_rope_dims = HD / 2;
+    expect_load_error("phi3 rope attn_factor non-positive",
+                      write_model("phi3", NULL, NULL, 999, 0, H),
+                      "invalid rope attention factor");
+    w_rope_attn_factor = 0.0f;
 
     w_rope_dims = HD / 2;
     expect_load_error("phi3 attn_qkv wrong row count",

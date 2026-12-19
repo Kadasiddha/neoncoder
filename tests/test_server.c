@@ -342,7 +342,17 @@ static void check_chat(void) {
     sb_free(&e_on);
     sb_free(&e_off);
 
-    chat_format_t others[] = {CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4};
+    {
+        sb_t p = {0};
+        chat_render(CHAT_PHI3, multi, 4, &p);
+        EXPECT(!strcmp(p.p, "<|system|>be terse<|end|><|user|>2+2?<|end|>"
+                            "<|assistant|><think>\n2+2 is 4\n</think>\n\n4<|end|>"
+                            "<|user|>3+3?<|end|><|assistant|>"),
+               "phi3 multi-turn render");
+        sb_free(&p);
+    }
+
+    chat_format_t others[] = {CHAT_CHATML, CHAT_DEEPSEEK, CHAT_GLM4, CHAT_PHI3};
     for (size_t i = 0; i < sizeof(others) / sizeof(*others); i++) {
         sb_t a = {0}, b = {0};
         chat_render_opts(others[i], single, 1, 0, &a);

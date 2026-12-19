@@ -144,6 +144,7 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
     if (!get_int(g, arch, "attention.head_count_kv", &m->n_head_kv)) m->n_head_kv = m->n_head;
     if (!get_float(g, arch, "rope.freq_base", &m->rope_base)) m->rope_base = 10000.0f;
     m->rope_pos_scale = 1.0f;
+    m->rope_attn_factor = 1.0f;
     {
         char key[96];
         gguf_str_t st = {NULL, 0};
@@ -161,6 +162,11 @@ nc_model_t *nc_model_load(const char *path, char *err, size_t errlen) {
                 goto fail;
             }
             m->rope_pos_scale = 1.0f / factor;
+        }
+        if (get_float(g, arch, "rope.scaling.attn_factor", &m->rope_attn_factor) &&
+            !(m->rope_attn_factor > 0.0f)) {
+            set_err(err, errlen, "invalid rope attention factor");
+            goto fail;
         }
     }
     if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv || m->n_head / m->n_head_kv > 64) {
@@ -459,8 +465,8 @@ nc_ctx_t *nc_ctx_create(const nc_model_t *m, int n_ctx, int n_threads, int preci
         if (m->rope_factors) inv_freq /= m->rope_factors[i];
         for (int pos = 0; pos < n_ctx; pos++) {
             float theta = (float)pos * m->rope_pos_scale * inv_freq;
-            c->rope_cos[(size_t)pos * half + i] = cosf(theta);
-            c->rope_sin[(size_t)pos * half + i] = sinf(theta);
+            c->rope_cos[(size_t)pos * half + i] = cosf(theta) * m->rope_attn_factor;
+            c->rope_sin[(size_t)pos * half + i] = sinf(theta) * m->rope_attn_factor;
         }
     }
     if (precise && m->repacked) {
